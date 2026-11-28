@@ -838,8 +838,13 @@ fn paint_box_with_opts(
         _ => {}
     }
 
-    let clips = !matches!(b.style.overflow_x, Overflow::Visible)
-        || !matches!(b.style.overflow_y, Overflow::Visible);
+    let is_root_or_body = b.node.map_or(false, |nid| {
+        doc.element(nid)
+            .map_or(false, |e| e.is_html() && (e.tag_is("html") || e.tag_is("body")))
+    });
+    let clips = !is_root_or_body
+        && (!matches!(b.style.overflow_x, Overflow::Visible)
+            || !matches!(b.style.overflow_y, Overflow::Visible));
     let mut rounded_clipped = false;
     if clips {
         let pb = b.dims.padding_box();
@@ -1005,7 +1010,7 @@ fn paint_replaced(
                 } else {
                     fb.blit_rgba(img.width, img.height, &img.rgba, x * s, y * s, w * s, h * s, alpha);
                 }
-            } else {
+            } else if !url.is_empty() {
                 fb.fill_rect(
                     x * s,
                     y * s,

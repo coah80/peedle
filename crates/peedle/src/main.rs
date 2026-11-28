@@ -82,6 +82,7 @@ fn run_headless(args: &[String]) {
     let mut height = 800.0f32;
     let mut wait_ms = 0u64;
     let mut dark_mode = false;
+    let mut dump_logs = false;
     let mut eval_code: Option<String> = None;
     let mut screenshot_url: Option<String> = None;
     let mut screenshot_out: Option<String> = None;
@@ -93,6 +94,10 @@ fn run_headless(args: &[String]) {
         match args[i].as_str() {
             "--dark" => {
                 dark_mode = true;
+                i += 1;
+            }
+            "--dump-logs" => {
+                dump_logs = true;
                 i += 1;
             }
             "--width" => {
@@ -148,7 +153,12 @@ fn run_headless(args: &[String]) {
             let step_ms = (wait_ms / steps).max(1);
             for _ in 0..steps {
                 page.js_env.advance_time_ms(step_ms);
+                page.sync_media_elements();
             }
+            page.js_env.flush_observers_now();
+            page.fetch_missing_images();
+            page.js_env.advance_time_ms(20);
+            page.dom_scan_dirty = true;
             page.recompute_if_needed();
         }
         if let Some(ref code) = eval_code {
@@ -163,6 +173,11 @@ fn run_headless(args: &[String]) {
         if let Err(e) = page.save_screenshot(Path::new(&out)) {
             eprintln!("screenshot error: {}", e);
             std::process::exit(1);
+        }
+        if dump_logs {
+            for (idx, line) in page.console_logs.iter().enumerate() {
+                println!("LOG[{}]: {}", idx, line);
+            }
         }
         println!(
             "Rendered {} ({}x{}, {} boxes, {} net reqs, {} logs) -> {}",
@@ -263,7 +278,12 @@ fn run_headless(args: &[String]) {
             let step_ms = (wait_ms / steps).max(1);
             for _ in 0..steps {
                 page.js_env.advance_time_ms(step_ms);
+                page.sync_media_elements();
             }
+            page.js_env.flush_observers_now();
+            page.fetch_missing_images();
+            page.js_env.advance_time_ms(20);
+            page.dom_scan_dirty = true;
             page.recompute_if_needed();
         }
         if let Some(ref code) = eval_code {

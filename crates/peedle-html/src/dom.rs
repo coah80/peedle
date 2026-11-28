@@ -565,6 +565,15 @@ impl Document {
     }
 
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let orig_template_contents = match &self.nodes[id.0].data {
+            NodeData::Element(e) => e.template_contents,
+            _ => None,
+        };
+        let new_template_contents = if orig_template_contents.is_some() {
+            Some(self.create_fragment())
+        } else {
+            None
+        };
         let cloned_data = match &self.nodes[id.0].data {
             NodeData::Document { quirks_mode } => NodeData::Document {
                 quirks_mode: *quirks_mode,
@@ -581,7 +590,7 @@ impl Document {
             NodeData::Element(e) => {
                 let mut copy = e.clone();
                 copy.shadow_root = None;
-                copy.template_contents = None;
+                copy.template_contents = new_template_contents;
                 NodeData::Element(copy)
             }
             NodeData::Text(s) => NodeData::Text(s.clone()),
@@ -598,6 +607,13 @@ impl Document {
         };
         let new_id = self.alloc(cloned_data);
         if deep {
+            if let (Some(orig_tc), Some(new_tc)) = (orig_template_contents, new_template_contents) {
+                let tc_kids = self.children(orig_tc);
+                for k in tc_kids {
+                    let ck = self.clone_node(k, true);
+                    self.append_child(new_tc, ck);
+                }
+            }
             let kids = self.children(id);
             for k in kids {
                 let ck = self.clone_node(k, true);

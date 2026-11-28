@@ -1074,7 +1074,7 @@ fn init_boolean(rt: &mut JsRuntime) {
         1,
         proto,
         Rc::new(|rt, _, args| {
-            let b = args.first().map(|v| v.to_boolean()).unwrap_or(false);
+            let b = args.first().map(|v| rt.to_boolean(v)).unwrap_or(false);
             if matches!(rt.native_new_target, Some(JsValue::Object(_))) {
                 let obj_proto = rt.get_prototype_from_new_target(rt.intrinsics.boolean_proto)?;
                 let obj = rt.heap.alloc_object(JsObject::new(

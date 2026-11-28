@@ -107,20 +107,37 @@ impl StreamingAudioDecoder {
 
     pub fn seek_to(&mut self, secs: f64) {
         let clamped = secs.max(0.0);
-        if let Some(time) = Time::try_from_secs_f64(clamped) {
-            let _ = self.reader.seek(
-                SeekMode::Coarse,
-                SeekTo::Time {
-                    time,
-                    track_id: Some(self.track_id),
-                },
-            );
-        }
+        let sought = if let Some(time) = Time::try_from_secs_f64(clamped) {
+            self.reader
+                .seek(
+                    SeekMode::Coarse,
+                    SeekTo::Time {
+                        time,
+                        track_id: Some(self.track_id),
+                    },
+                )
+                .is_ok()
+        } else {
+            false
+        };
         self.decoder.reset();
-        self.cur_pts_sec = clamped;
+        self.cur_pts_sec = if sought { clamped } else { 0.0 };
         self.resample_phase = 0.0;
         self.last_l = 0.0;
         self.last_r = 0.0;
+        if !sought && clamped > 0.02 {
+            while let Ok(Some(pkt)) = self.reader.next_packet() {
+                if pkt.track_id != self.track_id {
+                    continue;
+                }
+                let ts = pkt.pts.get().max(0) as u64;
+                let pts = (ts as f64) * (self.time_base_num as f64) / (self.time_base_den as f64);
+                self.cur_pts_sec = pts;
+                if pts + 0.03 >= clamped {
+                    break;
+                }
+            }
+        }
     }
 
     pub fn decode_next_packet_stereo_i16(

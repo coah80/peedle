@@ -3,8 +3,8 @@ use crate::parser::{
     Stylesheet, Viewport,
 };
 use crate::selector::{
-    matches_complex_selector, ComplexSelector, PseudoClass, PseudoElement, SimpleSelector,
-    Specificity,
+    matches_complex_selector, Combinator, ComplexSelector, CompoundSelector, PseudoClass,
+    PseudoElement, SimpleSelector, Specificity,
 };
 use crate::style::{
     is_inherited_property, ua_stylesheet, AlignContent, AlignItems, AlignSelf, BackgroundClip,
@@ -163,6 +163,7 @@ struct RuleIndex<'a> {
     by_id: HashMap<&'a str, Vec<usize>>,
     by_class: HashMap<&'a str, Vec<usize>>,
     by_tag: HashMap<String, Vec<usize>>,
+    by_attr: HashMap<String, Vec<usize>>,
     universal: Vec<usize>,
 }
 
@@ -171,12 +172,14 @@ impl<'a> RuleIndex<'a> {
         let mut by_id: HashMap<&'a str, Vec<usize>> = HashMap::new();
         let mut by_class: HashMap<&'a str, Vec<usize>> = HashMap::new();
         let mut by_tag: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_attr: HashMap<String, Vec<usize>> = HashMap::new();
         let mut universal: Vec<usize> = Vec::new();
 
         for (idx, rule) in rules.iter().enumerate() {
             let mut key_id: Option<&'a str> = None;
             let mut key_class: Option<&'a str> = None;
             let mut key_tag: Option<&'a str> = None;
+            let mut key_attr: Option<&'a str> = None;
             if let Some(last) = rule.selector.compounds.last() {
                 for s in &last.simple {
                     match s {
@@ -186,6 +189,9 @@ impl<'a> RuleIndex<'a> {
                         }
                         SimpleSelector::Type(t) if key_tag.is_none() => {
                             key_tag = Some(t.as_str())
+                        }
+                        SimpleSelector::Attr(a) if key_attr.is_none() => {
+                            key_attr = Some(a.name.as_str())
                         }
                         _ => {}
                     }
@@ -197,6 +203,8 @@ impl<'a> RuleIndex<'a> {
                 by_class.entry(c).or_default().push(idx);
             } else if let Some(t) = key_tag {
                 by_tag.entry(t.to_ascii_lowercase()).or_default().push(idx);
+            } else if let Some(a) = key_attr {
+                by_attr.entry(a.to_ascii_lowercase()).or_default().push(idx);
             } else {
                 universal.push(idx);
             }
@@ -207,6 +215,7 @@ impl<'a> RuleIndex<'a> {
             by_id,
             by_class,
             by_tag,
+            by_attr,
             universal,
         }
     }
@@ -215,10 +224,36 @@ impl<'a> RuleIndex<'a> {
         for &idx in &self.universal {
             f(&self.rules[idx]);
         }
-        let tag_lower = el.tag_name.to_ascii_lowercase();
-        if let Some(bucket) = self.by_tag.get(&tag_lower) {
-            for &idx in bucket {
-                f(&self.rules[idx]);
+        if el.tag_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+            if let Some(bucket) = self.by_tag.get(el.tag_name.as_str()) {
+                for &idx in bucket {
+                    f(&self.rules[idx]);
+                }
+            }
+        } else {
+            let tag_lower = el.tag_name.to_ascii_lowercase();
+            if let Some(bucket) = self.by_tag.get(&tag_lower) {
+                for &idx in bucket {
+                    f(&self.rules[idx]);
+                }
+            }
+        }
+        if !self.by_attr.is_empty() {
+            for attr in &el.attributes {
+                if attr.name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    if let Some(bucket) = self.by_attr.get(attr.name.as_str()) {
+                        for &idx in bucket {
+                            f(&self.rules[idx]);
+                        }
+                    }
+                } else {
+                    let lower = attr.name.to_ascii_lowercase();
+                    if let Some(bucket) = self.by_attr.get(&lower) {
+                        for &idx in bucket {
+                            f(&self.rules[idx]);
+                        }
+                    }
+                }
             }
         }
         if let Some(id) = el.id() {
@@ -243,6 +278,572 @@ impl<'a> RuleIndex<'a> {
             }
         }
     }
+}
+
+trait RuleLookup {
+    fn for_each_candidate_rule(
+        &self,
+        el: &ElementData,
+        f: impl FnMut(&ComplexSelector, &[Declaration], Origin, Option<usize>, usize, Specificity),
+    );
+}
+
+impl<'a> RuleLookup for RuleIndex<'a> {
+    fn for_each_candidate_rule(
+        &self,
+        el: &ElementData,
+        mut f: impl FnMut(&ComplexSelector, &[Declaration], Origin, Option<usize>, usize, Specificity),
+    ) {
+        self.for_each_candidate(el, |r| {
+            f(r.selector, r.declarations, r.origin, r.layer_rank, r.order, r.specificity);
+        });
+    }
+}
+
+struct OwnedFlatRule {
+    selector: ComplexSelector,
+    declarations: Rc<[Declaration]>,
+    origin: Origin,
+    layer_rank: Option<usize>,
+    order: usize,
+    specificity: Specificity,
+}
+
+pub struct AppendedSheetKeys {
+    pub tags: HashSet<String>,
+    pub classes: HashSet<String>,
+    pub ids: HashSet<String>,
+    pub full_restyle: bool,
+}
+
+pub struct CompiledStyleIndex {
+    pub viewport: Viewport,
+    rules: Vec<OwnedFlatRule>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+    by_attr: HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+    keyframes: HashMap<String, KeyframesRule>,
+    font_faces: Vec<FontFaceRule>,
+    hover_selectors: Vec<ComplexSelector>,
+    sibling_or_has_classes: HashSet<String>,
+    sibling_or_has_attrs: HashSet<String>,
+    has_id_in_sibling_or_has: bool,
+    has_has_selector: bool,
+    has_subject_tags: HashSet<String>,
+    has_subject_classes: HashSet<String>,
+    has_subject_ids: HashSet<String>,
+    has_universal_subject: bool,
+    author_layers: LayerRegistry,
+    order_counter: usize,
+}
+
+fn collect_compound_invalidation_keys(
+    comp: &CompoundSelector,
+    classes: &mut HashSet<String>,
+    attrs: &mut HashSet<String>,
+    has_id: &mut bool,
+) {
+    for s in &comp.simple {
+        match s {
+            SimpleSelector::Class(c) => {
+                classes.insert(c.clone());
+            }
+            SimpleSelector::Attr(a) => {
+                attrs.insert(a.name.to_ascii_lowercase());
+            }
+            SimpleSelector::Id(_) => {
+                *has_id = true;
+            }
+            SimpleSelector::PseudoClass(
+                PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list),
+            ) => {
+                for sel in &list.selectors {
+                    for c in &sel.compounds {
+                        collect_compound_invalidation_keys(c, classes, attrs, has_id);
+                    }
+                }
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
+                for r in rels {
+                    for c in &r.selector.compounds {
+                        collect_compound_invalidation_keys(c, classes, attrs, has_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_has_subject_key(
+    comp: &CompoundSelector,
+    tags: &mut HashSet<String>,
+    classes: &mut HashSet<String>,
+    ids: &mut HashSet<String>,
+    universal: &mut bool,
+) {
+    let mut found = false;
+    for s in &comp.simple {
+        match s {
+            SimpleSelector::Id(id) => {
+                ids.insert(id.clone());
+                found = true;
+                break;
+            }
+            SimpleSelector::Class(c) => {
+                classes.insert(c.clone());
+                found = true;
+                break;
+            }
+            SimpleSelector::Type(t) => {
+                tags.insert(t.to_ascii_lowercase());
+                found = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !found {
+        *universal = true;
+    }
+}
+
+fn collect_selector_sibling_keys(
+    sel: &ComplexSelector,
+    classes: &mut HashSet<String>,
+    attrs: &mut HashSet<String>,
+    has_id: &mut bool,
+    has_has: &mut bool,
+    has_tags: &mut HashSet<String>,
+    has_classes: &mut HashSet<String>,
+    has_ids: &mut HashSet<String>,
+    has_universal: &mut bool,
+) {
+    let has_sib = sel
+        .combinators
+        .iter()
+        .any(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling));
+    if has_sib {
+        for (i, comp) in sel.compounds.iter().enumerate() {
+            if i + 1 < sel.compounds.len() {
+                collect_compound_invalidation_keys(comp, classes, attrs, has_id);
+            }
+        }
+    }
+    for comp in &sel.compounds {
+        for s in &comp.simple {
+            if let SimpleSelector::PseudoClass(PseudoClass::Has(rels)) = s {
+                *has_has = true;
+                collect_has_subject_key(comp, has_tags, has_classes, has_ids, has_universal);
+                for r in rels {
+                    for c in &r.selector.compounds {
+                        collect_compound_invalidation_keys(c, classes, attrs, has_id);
+                    }
+                }
+            } else if let SimpleSelector::PseudoClass(
+                PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list),
+            ) = s
+            {
+                for sub in &list.selectors {
+                    collect_selector_sibling_keys(
+                        sub,
+                        classes,
+                        attrs,
+                        has_id,
+                        has_has,
+                        has_tags,
+                        has_classes,
+                        has_ids,
+                        has_universal,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl CompiledStyleIndex {
+    pub fn build(author_sheets: &[Rc<Stylesheet>], viewport: Viewport) -> Self {
+        let ua_sheet = cached_ua_stylesheet();
+        let mut flat_rules: Vec<FlatRule<'_>> = Vec::new();
+        let mut order_counter = 0usize;
+        let mut keyframes = HashMap::new();
+        let mut font_faces = Vec::new();
+        let mut ua_layers = LayerRegistry::new();
+        collect_rules(
+            &ua_sheet.rules,
+            Origin::Ua,
+            None,
+            &mut ua_layers,
+            &viewport,
+            &mut flat_rules,
+            &mut order_counter,
+            &mut keyframes,
+            &mut font_faces,
+        );
+        let mut author_layers = LayerRegistry::new();
+        for sheet in author_sheets {
+            collect_rules(
+                &sheet.rules,
+                Origin::Author,
+                None,
+                &mut author_layers,
+                &viewport,
+                &mut flat_rules,
+                &mut order_counter,
+                &mut keyframes,
+                &mut font_faces,
+            );
+        }
+
+        let mut idx = Self {
+            viewport,
+            rules: Vec::with_capacity(flat_rules.len()),
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            by_attr: HashMap::new(),
+            universal: Vec::new(),
+            keyframes,
+            font_faces,
+            hover_selectors: Vec::new(),
+            sibling_or_has_classes: HashSet::new(),
+            sibling_or_has_attrs: HashSet::new(),
+            has_id_in_sibling_or_has: false,
+            has_has_selector: false,
+            has_subject_tags: HashSet::new(),
+            has_subject_classes: HashSet::new(),
+            has_subject_ids: HashSet::new(),
+            has_universal_subject: false,
+            author_layers,
+            order_counter,
+        };
+        idx.index_flat_rules(flat_rules, None);
+        idx
+    }
+
+    fn index_flat_rules(
+        &mut self,
+        flat_rules: Vec<FlatRule<'_>>,
+        mut out_keys: Option<&mut AppendedSheetKeys>,
+    ) {
+        let mut decl_cache: HashMap<usize, Rc<[Declaration]>> = HashMap::new();
+        for r in flat_rules {
+            let idx = self.rules.len();
+            if selector_has_hover(r.selector) {
+                self.hover_selectors.push(r.selector.clone());
+            }
+            collect_selector_sibling_keys(
+                r.selector,
+                &mut self.sibling_or_has_classes,
+                &mut self.sibling_or_has_attrs,
+                &mut self.has_id_in_sibling_or_has,
+                &mut self.has_has_selector,
+                &mut self.has_subject_tags,
+                &mut self.has_subject_classes,
+                &mut self.has_subject_ids,
+                &mut self.has_universal_subject,
+            );
+            let mut key_id: Option<&str> = None;
+            let mut key_class: Option<&str> = None;
+            let mut key_tag: Option<&str> = None;
+            let mut key_attr: Option<&str> = None;
+            if let Some(last) = r.selector.compounds.last() {
+                for s in &last.simple {
+                    match s {
+                        SimpleSelector::Id(id) if key_id.is_none() => key_id = Some(id.as_str()),
+                        SimpleSelector::Class(c) if key_class.is_none() => key_class = Some(c.as_str()),
+                        SimpleSelector::Type(t) if key_tag.is_none() => key_tag = Some(t.as_str()),
+                        SimpleSelector::Attr(a) if key_attr.is_none() => key_attr = Some(a.name.as_str()),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(id) = key_id {
+                self.by_id.entry(id.to_string()).or_default().push(idx);
+                if let Some(ref mut k) = out_keys {
+                    k.ids.insert(id.to_string());
+                }
+            } else if let Some(c) = key_class {
+                self.by_class.entry(c.to_string()).or_default().push(idx);
+                if let Some(ref mut k) = out_keys {
+                    k.classes.insert(c.to_string());
+                }
+            } else if let Some(t) = key_tag {
+                let tl = t.to_ascii_lowercase();
+                self.by_tag.entry(tl.clone()).or_default().push(idx);
+                if let Some(ref mut k) = out_keys {
+                    if tl == "html" || tl == "body" {
+                        k.full_restyle = true;
+                    } else {
+                        k.tags.insert(tl);
+                    }
+                }
+            } else if let Some(a) = key_attr {
+                self.by_attr.entry(a.to_ascii_lowercase()).or_default().push(idx);
+                if let Some(ref mut k) = out_keys {
+                    k.full_restyle = true;
+                }
+            } else {
+                self.universal.push(idx);
+                if let Some(ref mut k) = out_keys {
+                    k.full_restyle = true;
+                }
+            }
+            let decl_ptr = r.declarations.as_ptr() as usize;
+            let decls = decl_cache
+                .entry(decl_ptr)
+                .or_insert_with(|| Rc::from(r.declarations.to_vec()))
+                .clone();
+            self.rules.push(OwnedFlatRule {
+                selector: r.selector.clone(),
+                declarations: decls,
+                origin: r.origin,
+                layer_rank: r.layer_rank,
+                order: r.order,
+                specificity: r.specificity,
+            });
+        }
+    }
+
+    pub fn append_sheet(&mut self, sheet: &Rc<Stylesheet>) -> AppendedSheetKeys {
+        let mut flat_rules: Vec<FlatRule<'_>> = Vec::new();
+        let prev_kf = self.keyframes.len();
+        let prev_ff = self.font_faces.len();
+        collect_rules(
+            &sheet.rules,
+            Origin::Author,
+            None,
+            &mut self.author_layers,
+            &self.viewport,
+            &mut flat_rules,
+            &mut self.order_counter,
+            &mut self.keyframes,
+            &mut self.font_faces,
+        );
+        let mut keys = AppendedSheetKeys {
+            tags: HashSet::new(),
+            classes: HashSet::new(),
+            ids: HashSet::new(),
+            full_restyle: self.keyframes.len() != prev_kf || self.font_faces.len() != prev_ff,
+        };
+        self.index_flat_rules(flat_rules, Some(&mut keys));
+        keys
+    }
+
+    pub fn has_has_selector(&self) -> bool {
+        self.has_has_selector
+    }
+
+    pub fn has_universal_has_subject(&self) -> bool {
+        self.has_universal_subject
+    }
+
+    pub fn matches_has_subject(&self, el: &ElementData) -> bool {
+        if let Some(id) = el.id() {
+            if self.has_subject_ids.contains(id) {
+                return true;
+            }
+        }
+        if !self.has_subject_classes.is_empty() {
+            for c in el.class_list() {
+                if self.has_subject_classes.contains(c) {
+                    return true;
+                }
+            }
+        }
+        if !self.has_subject_tags.is_empty() {
+            if el.tag_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                if self.has_subject_tags.contains(el.tag_name.as_str()) {
+                    return true;
+                }
+            } else if self.has_subject_tags.contains(&el.tag_name.to_ascii_lowercase()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn attr_affects_siblings(&self, attr_name: &str) -> bool {
+        let lower = attr_name.to_ascii_lowercase();
+        if lower == "id" && self.has_id_in_sibling_or_has {
+            return true;
+        }
+        self.sibling_or_has_attrs.contains(&lower)
+    }
+
+    pub fn class_affects_siblings(&self, cls: &str) -> bool {
+        self.sibling_or_has_classes.contains(cls)
+    }
+}
+
+impl RuleLookup for CompiledStyleIndex {
+    fn for_each_candidate_rule(
+        &self,
+        el: &ElementData,
+        mut f: impl FnMut(&ComplexSelector, &[Declaration], Origin, Option<usize>, usize, Specificity),
+    ) {
+        for &idx in &self.universal {
+            let r = &self.rules[idx];
+            f(&r.selector, &r.declarations, r.origin, r.layer_rank, r.order, r.specificity);
+        }
+        if el.tag_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+            if let Some(bucket) = self.by_tag.get(el.tag_name.as_str()) {
+                for &idx in bucket {
+                    let r = &self.rules[idx];
+                    f(&r.selector, &r.declarations, r.origin, r.layer_rank, r.order, r.specificity);
+                }
+            }
+        } else {
+            let tag_lower = el.tag_name.to_ascii_lowercase();
+            if let Some(bucket) = self.by_tag.get(&tag_lower) {
+                for &idx in bucket {
+                    let r = &self.rules[idx];
+                    f(&r.selector, &r.declarations, r.origin, r.layer_rank, r.order, r.specificity);
+                }
+            }
+        }
+        if !self.by_attr.is_empty() {
+            for attr in &el.attributes {
+                if attr.name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    if let Some(bucket) = self.by_attr.get(attr.name.as_str()) {
+                        for &idx in bucket {
+                            let r = &self.rules[idx];
+                            f(&r.selector, &r.declarations, r.origin, r.layer_rank, r.order, r.specificity);
+                        }
+                    }
+                } else {
+                    let lower = attr.name.to_ascii_lowercase();
+                    if let Some(bucket) = self.by_attr.get(&lower) {
+                        for &idx in bucket {
+                            let r = &self.rules[idx];
+                            f(&r.selector, &r.declarations, r.origin, r.layer_rank, r.order, r.specificity);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(id) = el.id() {
+            if let Some(bucket) = self.by_id.get(id) {
+                for &idx in bucket {
+                    let r = &self.rules[idx];
+                    f(&r.selector, &r.declarations, r.origin, r.layer_rank, r.order, r.specificity);
+                }
+            }
+        }
+        if let Some(cls_attr) = el.get_attr("class") {
+            let mut seen: Vec<&str> = Vec::new();
+            for cls in cls_attr.split_ascii_whitespace() {
+                if seen.contains(&cls) {
+                    continue;
+                }
+                seen.push(cls);
+                if let Some(bucket) = self.by_class.get(cls) {
+                    for &idx in bucket {
+                        let r = &self.rules[idx];
+                        f(&r.selector, &r.declarations, r.origin, r.layer_rank, r.order, r.specificity);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn compute_styles_indexed(doc: &Document, index: &CompiledStyleIndex) -> StyleMap {
+    let ua_sheet = cached_ua_stylesheet();
+    let mut map = StyleMap {
+        viewport: index.viewport,
+        keyframes: index.keyframes.clone(),
+        font_faces: index.font_faces.clone(),
+        hover_selectors: index.hover_selectors.clone(),
+        ..Default::default()
+    };
+    let prev_dark = crate::values::set_active_dark_mode(index.viewport.dark_mode);
+    let root_default = ComputedStyle::default();
+    let mut root_font_size = 16.0f32;
+    if let Some(doc_el) = doc.document_element_of(doc.root) {
+        resolve_subtree(
+            doc,
+            doc_el,
+            &root_default,
+            &mut root_font_size,
+            true,
+            index,
+            ua_sheet,
+            &index.viewport,
+            &mut map,
+        );
+    } else {
+        for child in doc.element_children(doc.root) {
+            resolve_subtree(
+                doc,
+                child,
+                &root_default,
+                &mut root_font_size,
+                true,
+                index,
+                ua_sheet,
+                &index.viewport,
+                &mut map,
+            );
+        }
+    }
+    crate::values::set_active_dark_mode(prev_dark);
+    map
+}
+
+pub fn restyle_subtrees_indexed(
+    doc: &Document,
+    roots: &[NodeId],
+    index: &CompiledStyleIndex,
+    map: &mut StyleMap,
+) -> Vec<NodeId> {
+    let mut target_nodes: Vec<NodeId> = Vec::new();
+    for &r in roots {
+        if doc.element(r).is_some() {
+            target_nodes.push(r);
+        }
+        for d in doc.descendants(r) {
+            if doc.element(d).is_some() {
+                target_nodes.push(d);
+            }
+        }
+    }
+    if target_nodes.is_empty() {
+        return Vec::new();
+    }
+    let ua_sheet = cached_ua_stylesheet();
+    let prev_dark = crate::values::set_active_dark_mode(index.viewport.dark_mode);
+    let root_default = ComputedStyle::default();
+    let mut root_font_size = doc
+        .document_element_of(doc.root)
+        .and_then(|de| map.styles.get(&de))
+        .map(|s| s.font_size)
+        .unwrap_or(16.0);
+    for &r in roots {
+        let is_root = doc.document_element_of(doc.root) == Some(r);
+        let parent_style = doc
+            .node(r)
+            .parent
+            .and_then(|p| map.styles.get(&p))
+            .cloned()
+            .unwrap_or_else(|| root_default.clone());
+        resolve_subtree(
+            doc,
+            r,
+            &parent_style,
+            &mut root_font_size,
+            is_root,
+            index,
+            ua_sheet,
+            &index.viewport,
+            map,
+        );
+    }
+    crate::values::set_active_dark_mode(prev_dark);
+    target_nodes
 }
 
 struct LayerRegistry {
@@ -310,6 +911,7 @@ pub fn restyle_subtrees(
     let mut tags: HashSet<String> = HashSet::new();
     let mut ids: HashSet<String> = HashSet::new();
     let mut classes: HashSet<String> = HashSet::new();
+    let mut attrs: HashSet<String> = HashSet::new();
 
     for &r in roots {
         if doc.element(r).is_some() {
@@ -334,6 +936,9 @@ pub fn restyle_subtrees(
                 for c in cls.split_ascii_whitespace() {
                     classes.insert(c.to_string());
                 }
+            }
+            for a in &el.attributes {
+                attrs.insert(a.name.to_ascii_lowercase());
             }
         }
     }
@@ -375,11 +980,13 @@ pub fn restyle_subtrees(
             let mut key_id = None;
             let mut key_class = None;
             let mut key_tag = None;
+            let mut key_attr = None;
             for s in &last.simple {
                 match s {
                     SimpleSelector::Id(id) if key_id.is_none() => key_id = Some(id.as_str()),
                     SimpleSelector::Class(c) if key_class.is_none() => key_class = Some(c.as_str()),
                     SimpleSelector::Type(t) if key_tag.is_none() => key_tag = Some(t.as_str()),
+                    SimpleSelector::Attr(a) if key_attr.is_none() => key_attr = Some(a.name.as_str()),
                     _ => {}
                 }
             }
@@ -391,6 +998,9 @@ pub fn restyle_subtrees(
             }
             if let Some(t) = key_tag {
                 return tags.contains(&t.to_ascii_lowercase());
+            }
+            if let Some(a) = key_attr {
+                return attrs.contains(&a.to_ascii_lowercase());
             }
         }
         true
@@ -420,6 +1030,7 @@ pub fn restyle_subtrees(
             &mut root_font_size,
             is_root,
             &rule_index,
+            &ua_sheet,
             &viewport,
             map,
         );
@@ -560,6 +1171,7 @@ pub fn compute_styles_with_ua_root(
             &mut root_font_size,
             true,
             &rule_index,
+            &ua_sheet,
             &viewport,
             &mut map,
         );
@@ -572,6 +1184,7 @@ pub fn compute_styles_with_ua_root(
                 &mut root_font_size,
                 true,
                 &rule_index,
+                &ua_sheet,
                 &viewport,
                 &mut map,
             );
@@ -691,13 +1304,14 @@ fn collect_rules<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_subtree(
+fn resolve_subtree<R: RuleLookup>(
     doc: &Document,
     node: NodeId,
     parent_style: &ComputedStyle,
     root_font_size: &mut f32,
     is_root_element: bool,
-    rule_index: &RuleIndex<'_>,
+    rule_index: &R,
+    ua_sheet: &Stylesheet,
     viewport: &Viewport,
     map: &mut StyleMap,
 ) {
@@ -721,24 +1335,23 @@ fn resolve_subtree(
         matched.push((key, decl));
     }
 
-    rule_index.for_each_candidate(el, |rule| {
-        if !matches_complex_selector(doc, node, rule.selector, None) {
+    rule_index.for_each_candidate_rule(el, |selector, declarations, origin, layer_rank, order, spec| {
+        if !matches_complex_selector(doc, node, selector, None) {
             return;
         }
-        let spec = rule.specificity;
-        let target = match rule.selector.pseudo_element {
+        let target = match selector.pseudo_element {
             None => &mut matched,
             Some(PseudoElement::Before) => &mut before_matched,
             Some(PseudoElement::After) => &mut after_matched,
             Some(_) => return,
         };
-        for (idx, decl) in rule.declarations.iter().enumerate() {
+        for (idx, decl) in declarations.iter().enumerate() {
             let key = CascadeKey::new(
-                rule.origin,
+                origin,
                 decl.important,
-                rule.layer_rank,
+                layer_rank,
                 spec,
-                rule.order,
+                order,
                 idx,
             );
             target.push((key, decl.clone()));
@@ -789,6 +1402,62 @@ fn resolve_subtree(
     let style_clone = computed.clone();
     map.styles.insert(node, computed);
 
+    if let Some(sr_id) = doc.element(node).and_then(|e| e.shadow_root) {
+        let mut shadow_sheets: Vec<Stylesheet> = Vec::new();
+        for d in doc.descendants(sr_id) {
+            if let Some(el) = doc.element(d) {
+                if el.is_html() && el.tag_is("style") {
+                    let css = doc.text_content(d);
+                    if !css.trim().is_empty() {
+                        shadow_sheets.push(crate::parse_stylesheet(&css));
+                    }
+                }
+            }
+        }
+        let mut flat: Vec<FlatRule<'_>> = Vec::new();
+        let mut order_counter = 0usize;
+        let mut ua_layers = LayerRegistry::new();
+        collect_rules(
+            &ua_sheet.rules,
+            Origin::Ua,
+            None,
+            &mut ua_layers,
+            viewport,
+            &mut flat,
+            &mut order_counter,
+            &mut map.keyframes,
+            &mut map.font_faces,
+        );
+        let mut author_layers = LayerRegistry::new();
+        for sheet in &shadow_sheets {
+            collect_rules(
+                &sheet.rules,
+                Origin::Author,
+                None,
+                &mut author_layers,
+                viewport,
+                &mut flat,
+                &mut order_counter,
+                &mut map.keyframes,
+                &mut map.font_faces,
+            );
+        }
+        let sr_index = RuleIndex::build(flat);
+        for child in doc.element_children(sr_id) {
+            resolve_subtree(
+                doc,
+                child,
+                &style_clone,
+                root_font_size,
+                false,
+                &sr_index,
+                ua_sheet,
+                viewport,
+                map,
+            );
+        }
+    }
+
     for child in doc.element_children(node) {
         resolve_subtree(
             doc,
@@ -797,6 +1466,7 @@ fn resolve_subtree(
             root_font_size,
             false,
             rule_index,
+            ua_sheet,
             viewport,
             map,
         );

@@ -161,24 +161,56 @@ pub struct ErrorData {
     pub stack: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum JsMapKey {
+    Undefined,
+    Null,
+    Bool(bool),
+    NumBits(u64),
+    BigInt(String),
+    Str(String),
+    Sym(u64),
+    Obj(ObjectId),
+}
+
+impl JsMapKey {
+    fn from_value(v: &JsValue) -> Self {
+        match v {
+            JsValue::Undefined => Self::Undefined,
+            JsValue::Null => Self::Null,
+            JsValue::Boolean(b) => Self::Bool(*b),
+            JsValue::Number(n) => {
+                if n.is_nan() {
+                    Self::NumBits(f64::NAN.to_bits())
+                } else if *n == 0.0 {
+                    Self::NumBits(0.0f64.to_bits())
+                } else {
+                    Self::NumBits(n.to_bits())
+                }
+            }
+            JsValue::BigInt(bi) => Self::BigInt(bi.to_string()),
+            JsValue::String(s) => Self::Str(s.clone()),
+            JsValue::Symbol(id) => Self::Sym(*id),
+            JsValue::Object(oid) => Self::Obj(*oid),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct MapData {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub count: usize,
+    index: HashMap<JsMapKey, usize>,
 }
 
 impl MapData {
     pub fn get(&self, key: &JsValue) -> Option<&JsValue> {
-        for entry in self.entries.iter().flatten() {
-            if entry.0.same_value_zero(key) {
-                return Some(&entry.1);
-            }
-        }
-        None
+        let idx = *self.index.get(&JsMapKey::from_value(key))?;
+        self.entries.get(idx)?.as_ref().map(|e| &e.1)
     }
 
     pub fn has(&self, key: &JsValue) -> bool {
-        self.get(key).is_some()
+        self.index.contains_key(&JsMapKey::from_value(key))
     }
 
     pub fn set(&mut self, key: JsValue, val: JsValue) {
@@ -186,20 +218,23 @@ impl MapData {
             JsValue::Number(n) if n == 0.0 => JsValue::Number(0.0),
             other => other,
         };
-        for entry in self.entries.iter_mut().flatten() {
-            if entry.0.same_value_zero(&norm_key) {
+        let mk = JsMapKey::from_value(&norm_key);
+        if let Some(&idx) = self.index.get(&mk) {
+            if let Some(Some(entry)) = self.entries.get_mut(idx) {
                 entry.1 = val;
                 return;
             }
         }
+        let idx = self.entries.len();
         self.entries.push(Some((norm_key, val)));
+        self.index.insert(mk, idx);
         self.count += 1;
     }
 
     pub fn delete(&mut self, key: &JsValue) -> bool {
-        for slot in &mut self.entries {
-            if let Some((k, _)) = slot {
-                if k.same_value_zero(key) {
+        if let Some(idx) = self.index.remove(&JsMapKey::from_value(key)) {
+            if let Some(slot) = self.entries.get_mut(idx) {
+                if slot.is_some() {
                     *slot = None;
                     self.count -= 1;
                     return true;
@@ -211,6 +246,7 @@ impl MapData {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.index.clear();
         self.count = 0;
     }
 }
@@ -219,14 +255,12 @@ impl MapData {
 pub struct SetData {
     pub entries: Vec<Option<JsValue>>,
     pub count: usize,
+    index: HashMap<JsMapKey, usize>,
 }
 
 impl SetData {
     pub fn has(&self, val: &JsValue) -> bool {
-        self.entries
-            .iter()
-            .flatten()
-            .any(|v| v.same_value_zero(val))
+        self.index.contains_key(&JsMapKey::from_value(val))
     }
 
     pub fn add(&mut self, val: JsValue) {
@@ -234,16 +268,19 @@ impl SetData {
             JsValue::Number(n) if n == 0.0 => JsValue::Number(0.0),
             other => other,
         };
-        if !self.has(&norm) {
+        let mk = JsMapKey::from_value(&norm);
+        if !self.index.contains_key(&mk) {
+            let idx = self.entries.len();
             self.entries.push(Some(norm));
+            self.index.insert(mk, idx);
             self.count += 1;
         }
     }
 
     pub fn delete(&mut self, val: &JsValue) -> bool {
-        for slot in &mut self.entries {
-            if let Some(v) = slot {
-                if v.same_value_zero(val) {
+        if let Some(idx) = self.index.remove(&JsMapKey::from_value(val)) {
+            if let Some(slot) = self.entries.get_mut(idx) {
+                if slot.is_some() {
                     *slot = None;
                     self.count -= 1;
                     return true;
@@ -255,6 +292,7 @@ impl SetData {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.index.clear();
         self.count = 0;
     }
 }
@@ -522,8 +560,8 @@ pub enum ObjectKind {
     Error(ErrorData),
     Map(MapData),
     Set(SetData),
-    WeakMap(Vec<(ObjectId, JsValue)>),
-    WeakSet(Vec<ObjectId>),
+    WeakMap(HashMap<ObjectId, JsValue>),
+    WeakSet(HashSet<ObjectId>),
     WeakRef(Option<JsValue>),
     FinalizationRegistry(FinalizationRegistryData),
     DisposableStack(DisposableStackData),
@@ -617,6 +655,8 @@ pub struct JsObject {
     pub private_fields: HashMap<(usize, String), PropEntry>,
     pub class_brands: Vec<usize>,
     pub host_data: Option<Box<dyn Any>>,
+    pub gc_refs: Vec<ObjectId>,
+    pub is_html_dda: bool,
 }
 
 impl JsObject {
@@ -631,6 +671,8 @@ impl JsObject {
             private_fields: HashMap::new(),
             class_brands: Vec::new(),
             host_data: None,
+            gc_refs: Vec::new(),
+            is_html_dda: false,
         }
     }
 
@@ -1017,6 +1059,9 @@ impl Heap {
                 for entry in obj.private_fields.values() {
                     trace_prop_entry(entry, &mut obj_stack);
                 }
+                for &r in &obj.gc_refs {
+                    obj_stack.push(r);
+                }
                 match &obj.kind {
                     ObjectKind::Function(f) => {
                         env_stack.push(f.env);
@@ -1340,7 +1385,7 @@ impl Heap {
             } else if let Some(obj) = slot {
                 match &mut obj.kind {
                     ObjectKind::WeakMap(entries) => {
-                        entries.retain(|(k, _)| k.0 < marked_objs.len() && marked_objs[k.0]);
+                        entries.retain(|k, _| k.0 < marked_objs.len() && marked_objs[k.0]);
                     }
                     ObjectKind::WeakSet(entries) => {
                         entries.retain(|k| k.0 < marked_objs.len() && marked_objs[k.0]);

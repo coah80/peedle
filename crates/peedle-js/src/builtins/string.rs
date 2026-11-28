@@ -47,15 +47,23 @@ pub fn init(rt: &mut JsRuntime) {
         "charAt",
         1,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
             let pos = to_integer_or_infinity(
                 rt.to_number(args.first().unwrap_or(&JsValue::Undefined))?,
             );
-            let units = to_u16(&s);
-            if pos < 0.0 || pos >= units.len() as f64 {
-                Ok(JsValue::String(String::new()))
-            } else {
-                Ok(JsValue::String(from_u16(&[units[pos as usize]])))
+            if pos < 0.0 {
+                return Ok(JsValue::String(String::new()));
+            }
+            match rt.str_utf16_unit(s, pos as usize) {
+                Some(u) => Ok(JsValue::String(from_u16(&[u]))),
+                None => Ok(JsValue::String(String::new())),
             }
         }),
     );
@@ -66,15 +74,23 @@ pub fn init(rt: &mut JsRuntime) {
         "charCodeAt",
         1,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
             let pos = to_integer_or_infinity(
                 rt.to_number(args.first().unwrap_or(&JsValue::Undefined))?,
             );
-            let units = to_u16(&s);
-            if pos < 0.0 || pos >= units.len() as f64 {
-                Ok(JsValue::Number(f64::NAN))
-            } else {
-                Ok(JsValue::Number(units[pos as usize] as f64))
+            if pos < 0.0 {
+                return Ok(JsValue::Number(f64::NAN));
+            }
+            match rt.str_utf16_unit(s, pos as usize) {
+                Some(u) => Ok(JsValue::Number(u as f64)),
+                None => Ok(JsValue::Number(f64::NAN)),
             }
         }),
     );
@@ -85,23 +101,32 @@ pub fn init(rt: &mut JsRuntime) {
         "codePointAt",
         1,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
             let pos = to_integer_or_infinity(
                 rt.to_number(args.first().unwrap_or(&JsValue::Undefined))?,
             );
-            let units = to_u16(&s);
-            if pos < 0.0 || pos >= units.len() as f64 {
+            if pos < 0.0 {
                 return Ok(JsValue::Undefined);
             }
             let idx = pos as usize;
-            let first = units[idx];
-            if (0xD800..=0xDBFF).contains(&first) && idx + 1 < units.len() {
-                let second = units[idx + 1];
-                if (0xDC00..=0xDFFF).contains(&second) {
-                    let cp = 0x10000
-                        + (((first as u32) - 0xD800) << 10)
-                        + ((second as u32) - 0xDC00);
-                    return Ok(JsValue::Number(cp as f64));
+            let Some(first) = rt.str_utf16_unit(s, idx) else {
+                return Ok(JsValue::Undefined);
+            };
+            if (0xD800..=0xDBFF).contains(&first) {
+                if let Some(second) = rt.str_utf16_unit(s, idx + 1) {
+                    if (0xDC00..=0xDFFF).contains(&second) {
+                        let cp = 0x10000
+                            + (((first as u32) - 0xD800) << 10)
+                            + ((second as u32) - 0xDC00);
+                        return Ok(JsValue::Number(cp as f64));
+                    }
                 }
             }
             Ok(JsValue::Number(first as f64))
@@ -114,20 +139,26 @@ pub fn init(rt: &mut JsRuntime) {
         "at",
         1,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
-            let units = to_u16(&s);
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
+            let len = rt.str_utf16_len(s);
             let rel = to_integer_or_infinity(
                 rt.to_number(args.first().unwrap_or(&JsValue::Undefined))?,
             );
-            let k = if rel >= 0.0 {
-                rel
-            } else {
-                units.len() as f64 + rel
-            };
-            if k < 0.0 || k >= units.len() as f64 {
+            let k = if rel >= 0.0 { rel } else { len as f64 + rel };
+            if k < 0.0 || k >= len as f64 {
                 Ok(JsValue::Undefined)
             } else {
-                Ok(JsValue::String(from_u16(&[units[k as usize]])))
+                match rt.str_utf16_unit(s, k as usize) {
+                    Some(u) => Ok(JsValue::String(from_u16(&[u]))),
+                    None => Ok(JsValue::Undefined),
+                }
             }
         }),
     );
@@ -138,9 +169,33 @@ pub fn init(rt: &mut JsRuntime) {
         "indexOf",
         1,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
             let search = rt.to_string(args.first().unwrap_or(&JsValue::Undefined))?;
-            let units = to_u16(&s);
+            if s.is_ascii() && search.is_ascii() {
+                let len = s.len();
+                let pos = match args.get(1) {
+                    None | Some(JsValue::Undefined) => 0usize,
+                    Some(v) => {
+                        let n = to_integer_or_infinity(rt.to_number(v)?);
+                        n.clamp(0.0, len as f64) as usize
+                    }
+                };
+                if search.is_empty() {
+                    return Ok(JsValue::Number(pos as f64));
+                }
+                if let Some(rel) = s[pos..].find(&search) {
+                    return Ok(JsValue::Number((pos + rel) as f64));
+                }
+                return Ok(JsValue::Number(-1.0));
+            }
+            let units = to_u16(s);
             let needle = to_u16(&search);
             let pos = match args.get(1) {
                 None | Some(JsValue::Undefined) => 0usize,
@@ -170,9 +225,41 @@ pub fn init(rt: &mut JsRuntime) {
         "lastIndexOf",
         1,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
             let search = rt.to_string(args.first().unwrap_or(&JsValue::Undefined))?;
-            let units = to_u16(&s);
+            if s.is_ascii() && search.is_ascii() {
+                let len = s.len();
+                let pos = match args.get(1) {
+                    None | Some(JsValue::Undefined) => len,
+                    Some(v) => {
+                        let n = rt.to_number(v)?;
+                        if n.is_nan() {
+                            len
+                        } else {
+                            to_integer_or_infinity(n).clamp(0.0, len as f64) as usize
+                        }
+                    }
+                };
+                if search.is_empty() {
+                    return Ok(JsValue::Number(pos as f64));
+                }
+                if search.len() > len {
+                    return Ok(JsValue::Number(-1.0));
+                }
+                let end = (pos + search.len()).min(len);
+                if let Some(found) = s[..end].rfind(&search) {
+                    return Ok(JsValue::Number(found as f64));
+                }
+                return Ok(JsValue::Number(-1.0));
+            }
+            let units = to_u16(s);
             let needle = to_u16(&search);
             let pos = match args.get(1) {
                 None | Some(JsValue::Undefined) => units.len(),
@@ -207,7 +294,14 @@ pub fn init(rt: &mut JsRuntime) {
         "includes",
         1,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
             let search_arg = args.first().unwrap_or(&JsValue::Undefined);
             if is_regexp_like(rt, search_arg)? {
                 return Err(JsError::type_err(
@@ -215,7 +309,17 @@ pub fn init(rt: &mut JsRuntime) {
                 ));
             }
             let search = rt.to_string(search_arg)?;
-            let units = to_u16(&s);
+            if s.is_ascii() && search.is_ascii() {
+                let len = s.len();
+                let pos = match args.get(1) {
+                    None | Some(JsValue::Undefined) => 0usize,
+                    Some(v) => {
+                        to_integer_or_infinity(rt.to_number(v)?).clamp(0.0, len as f64) as usize
+                    }
+                };
+                return Ok(JsValue::Boolean(s[pos..].contains(&search)));
+            }
+            let units = to_u16(s);
             let needle = to_u16(&search);
             let pos = match args.get(1) {
                 None | Some(JsValue::Undefined) => 0usize,
@@ -244,7 +348,14 @@ pub fn init(rt: &mut JsRuntime) {
         "startsWith",
         1,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
             let search_arg = args.first().unwrap_or(&JsValue::Undefined);
             if is_regexp_like(rt, search_arg)? {
                 return Err(JsError::type_err(
@@ -252,7 +363,17 @@ pub fn init(rt: &mut JsRuntime) {
                 ));
             }
             let search = rt.to_string(search_arg)?;
-            let units = to_u16(&s);
+            if s.is_ascii() && search.is_ascii() {
+                let len = s.len();
+                let pos = match args.get(1) {
+                    None | Some(JsValue::Undefined) => 0usize,
+                    Some(v) => {
+                        to_integer_or_infinity(rt.to_number(v)?).clamp(0.0, len as f64) as usize
+                    }
+                };
+                return Ok(JsValue::Boolean(s[pos..].starts_with(&search)));
+            }
+            let units = to_u16(s);
             let needle = to_u16(&search);
             let pos = match args.get(1) {
                 None | Some(JsValue::Undefined) => 0usize,
@@ -273,7 +394,14 @@ pub fn init(rt: &mut JsRuntime) {
         "endsWith",
         1,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
             let search_arg = args.first().unwrap_or(&JsValue::Undefined);
             if is_regexp_like(rt, search_arg)? {
                 return Err(JsError::type_err(
@@ -281,7 +409,17 @@ pub fn init(rt: &mut JsRuntime) {
                 ));
             }
             let search = rt.to_string(search_arg)?;
-            let units = to_u16(&s);
+            if s.is_ascii() && search.is_ascii() {
+                let len = s.len();
+                let end = match args.get(1) {
+                    None | Some(JsValue::Undefined) => len,
+                    Some(v) => {
+                        to_integer_or_infinity(rt.to_number(v)?).clamp(0.0, len as f64) as usize
+                    }
+                };
+                return Ok(JsValue::Boolean(s[..end].ends_with(&search)));
+            }
+            let units = to_u16(s);
             let needle = to_u16(&search);
             let end = match args.get(1) {
                 None | Some(JsValue::Undefined) => units.len(),
@@ -304,8 +442,44 @@ pub fn init(rt: &mut JsRuntime) {
         "slice",
         2,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
-            let units = to_u16(&s);
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
+            if s.is_ascii() {
+                let len = s.len();
+                let start = match args.first() {
+                    None | Some(JsValue::Undefined) => 0usize,
+                    Some(v) => {
+                        let n = to_integer_or_infinity(rt.to_number(v)?);
+                        if n < 0.0 {
+                            (len as f64 + n).max(0.0) as usize
+                        } else {
+                            (n as usize).min(len)
+                        }
+                    }
+                };
+                let end = match args.get(1) {
+                    None | Some(JsValue::Undefined) => len,
+                    Some(v) => {
+                        let n = to_integer_or_infinity(rt.to_number(v)?);
+                        if n < 0.0 {
+                            (len as f64 + n).max(0.0) as usize
+                        } else {
+                            (n as usize).min(len)
+                        }
+                    }
+                };
+                if start >= end {
+                    return Ok(JsValue::String(String::new()));
+                }
+                return Ok(JsValue::String(s[start..end].to_string()));
+            }
+            let units = to_u16(s);
             let len = units.len();
             let start = match args.first() {
                 None | Some(JsValue::Undefined) => 0usize,
@@ -343,8 +517,32 @@ pub fn init(rt: &mut JsRuntime) {
         "substring",
         2,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
-            let units = to_u16(&s);
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
+            if s.is_ascii() {
+                let len = s.len();
+                let s1 = match args.first() {
+                    None | Some(JsValue::Undefined) => 0usize,
+                    Some(v) => {
+                        to_integer_or_infinity(rt.to_number(v)?).clamp(0.0, len as f64) as usize
+                    }
+                };
+                let s2 = match args.get(1) {
+                    None | Some(JsValue::Undefined) => len,
+                    Some(v) => {
+                        to_integer_or_infinity(rt.to_number(v)?).clamp(0.0, len as f64) as usize
+                    }
+                };
+                let (from, to) = if s1 <= s2 { (s1, s2) } else { (s2, s1) };
+                return Ok(JsValue::String(s[from..to].to_string()));
+            }
+            let units = to_u16(s);
             let len = units.len();
             let s1 = match args.first() {
                 None | Some(JsValue::Undefined) => 0usize,
@@ -369,8 +567,35 @@ pub fn init(rt: &mut JsRuntime) {
         "substr",
         2,
         Rc::new(|rt, this, args| {
-            let s = require_string_this(rt, &this)?;
-            let units = to_u16(&s);
+            let owned;
+            let s: &str = match &this {
+                JsValue::String(st) => st.as_str(),
+                _ => {
+                    owned = require_string_this(rt, &this)?;
+                    owned.as_str()
+                }
+            };
+            if s.is_ascii() {
+                let len = s.len();
+                let raw_start = match args.first() {
+                    None | Some(JsValue::Undefined) => 0.0,
+                    Some(v) => to_integer_or_infinity(rt.to_number(v)?),
+                };
+                let start = if raw_start < 0.0 {
+                    (len as f64 + raw_start).max(0.0) as usize
+                } else {
+                    (raw_start as usize).min(len)
+                };
+                let count = match args.get(1) {
+                    None | Some(JsValue::Undefined) => len - start,
+                    Some(v) => {
+                        to_integer_or_infinity(rt.to_number(v)?).clamp(0.0, (len - start) as f64)
+                            as usize
+                    }
+                };
+                return Ok(JsValue::String(s[start..start + count].to_string()));
+            }
+            let units = to_u16(s);
             let len = units.len();
             let raw_start = match args.first() {
                 None | Some(JsValue::Undefined) => 0.0,

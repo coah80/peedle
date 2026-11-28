@@ -355,6 +355,7 @@ pub enum GridTrackSize {
     MaxContent,
     MinMax(Box<GridTrackSize>, Box<GridTrackSize>),
     FitContent(f32),
+    FitContentPercent(f32),
     Repeat(GridRepeatCount, Vec<GridTrackSize>),
 }
 
@@ -1645,7 +1646,7 @@ pub fn parse_transforms(tokens: &[Token]) -> Vec<TransformOp> {
         let end = if depth == 0 { i - 1 } else { i };
         let args = split_commas(&trimmed[start..end]);
         match lower.as_str() {
-            "translate" => {
+            "translate" | "translate3d" => {
                 let x = parse_length_percentage_auto(args.first().copied().unwrap_or(&[]))
                     .unwrap_or_else(|| LengthPercentageAuto::px(0.0));
                 let y = args
@@ -1666,7 +1667,7 @@ pub fn parse_transforms(tokens: &[Token]) -> Vec<TransformOp> {
                     ops.push(TransformOp::TranslateY(y));
                 }
             }
-            "scale" => {
+            "scale" | "scale3d" => {
                 if let Some(sx) = first_number(args.first().copied().unwrap_or(&[])) {
                     let sy = args.get(1).and_then(|a| first_number(a)).unwrap_or(sx);
                     ops.push(TransformOp::Scale(sx, sy));
@@ -1682,7 +1683,7 @@ pub fn parse_transforms(tokens: &[Token]) -> Vec<TransformOp> {
                     ops.push(TransformOp::ScaleY(sy));
                 }
             }
-            "rotate" => {
+            "rotate" | "rotatez" => {
                 if let Some(deg) = trim_ws(args.first().copied().unwrap_or(&[]))
                     .first()
                     .and_then(parse_angle_deg)
@@ -1856,10 +1857,16 @@ pub fn parse_grid_tracks_with_names(
                         }
                     }
                     "fit-content" => {
-                        let px = parse_length_percentage_auto(inner)
-                            .and_then(|l| l.resolve(ctx))
-                            .unwrap_or(0.0);
-                        tracks.push(GridTrackSize::FitContent(px));
+                        match parse_length_percentage_auto(inner) {
+                            Some(LengthPercentageAuto::Percent(p)) => {
+                                tracks.push(GridTrackSize::FitContentPercent(p));
+                            }
+                            Some(l) => {
+                                let px = l.resolve(ctx).unwrap_or(0.0);
+                                tracks.push(GridTrackSize::FitContent(px));
+                            }
+                            None => tracks.push(GridTrackSize::FitContent(0.0)),
+                        }
                     }
                     "repeat" => {
                         let args = split_commas(inner);

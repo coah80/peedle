@@ -18,17 +18,33 @@ pub fn define_event_system(rt: &mut JsRuntime, dom: SharedDom, event_target_prot
                 return Ok(JsValue::Undefined);
             }
             let (capture, once, passive) = parse_listener_options(rt, args.get(2))?;
-            let target = extract_target_node(rt, this);
-            d1.borrow_mut().add_listener(
-                target,
-                EventListenerEntry {
-                    event_type: etype,
-                    callback: cb,
-                    capture,
-                    once,
-                    passive,
-                },
-            );
+            let entry = EventListenerEntry {
+                event_type: etype,
+                callback: cb,
+                capture,
+                once,
+                passive,
+            };
+            if let Some(nid) = extract_target_node(rt, this.clone()) {
+                d1.borrow_mut().add_listener(Some(nid), entry);
+            } else if let Some(oid) = this.as_object() {
+                if oid == rt.global_object() {
+                    d1.borrow_mut().add_listener(None, entry);
+                } else {
+                    let mut st = d1.borrow_mut();
+                    let list = st.obj_listeners.entry(oid).or_default();
+                    let exists = list.iter().any(|e| {
+                        e.event_type == entry.event_type
+                            && e.callback == entry.callback
+                            && e.capture == entry.capture
+                    });
+                    if !exists {
+                        list.push(entry);
+                    }
+                }
+            } else {
+                d1.borrow_mut().add_listener(None, entry);
+            }
             Ok(JsValue::Undefined)
         }),
     );
@@ -42,8 +58,17 @@ pub fn define_event_system(rt: &mut JsRuntime, dom: SharedDom, event_target_prot
             let etype = args.first().map(|v| rt.to_string(v)).transpose()?.unwrap_or_default();
             let cb = args.get(1).cloned().unwrap_or(JsValue::Undefined);
             let (capture, _, _) = parse_listener_options(rt, args.get(2))?;
-            let target = extract_target_node(rt, this);
-            d2.borrow_mut().remove_listener(target, &etype, &cb, capture);
+            if let Some(nid) = extract_target_node(rt, this.clone()) {
+                d2.borrow_mut().remove_listener(Some(nid), &etype, &cb, capture);
+            } else if let Some(oid) = this.as_object() {
+                if oid == rt.global_object() {
+                    d2.borrow_mut().remove_listener(None, &etype, &cb, capture);
+                } else if let Some(list) = d2.borrow_mut().obj_listeners.get_mut(&oid) {
+                    list.retain(|e| !(e.event_type == etype && e.callback == cb && e.capture == capture));
+                }
+            } else {
+                d2.borrow_mut().remove_listener(None, &etype, &cb, capture);
+            }
             Ok(JsValue::Undefined)
         }),
     );
@@ -57,8 +82,17 @@ pub fn define_event_system(rt: &mut JsRuntime, dom: SharedDom, event_target_prot
             let Some(ev_oid) = args.first().and_then(|v| v.as_object()) else {
                 return Err(JsError::type_err("dispatchEvent requires an Event"));
             };
-            let target = extract_target_node(rt, this);
-            let ok = dispatch_event_object(rt, &d3, target, ev_oid)?;
+            if let Some(nid) = extract_target_node(rt, this.clone()) {
+                let ok = dispatch_event_object(rt, &d3, Some(nid), ev_oid)?;
+                return Ok(JsValue::Boolean(ok));
+            }
+            if let Some(oid) = this.as_object() {
+                if oid != rt.global_object() {
+                    let ok = dispatch_event_on_object(rt, &d3, oid, ev_oid)?;
+                    return Ok(JsValue::Boolean(ok));
+                }
+            }
+            let ok = dispatch_event_object(rt, &d3, None, ev_oid)?;
             Ok(JsValue::Boolean(ok))
         }),
     );
@@ -283,6 +317,30 @@ pub fn define_event_system(rt: &mut JsRuntime, dom: SharedDom, event_target_prot
         "HashChangeEvent",
         "PopStateEvent",
         "MessageEvent",
+        "AnimationEvent",
+        "TransitionEvent",
+        "TouchEvent",
+        "DragEvent",
+        "ClipboardEvent",
+        "CompositionEvent",
+        "ProgressEvent",
+        "PageTransitionEvent",
+        "StorageEvent",
+        "PromiseRejectionEvent",
+        "CloseEvent",
+        "SecurityPolicyViolationEvent",
+        "SubmitEvent",
+        "FormDataEvent",
+        "ToggleEvent",
+        "BeforeUnloadEvent",
+        "DeviceMotionEvent",
+        "DeviceOrientationEvent",
+        "MediaQueryListEvent",
+        "BlobEvent",
+        "TrackEvent",
+        "IDBVersionChangeEvent",
+        "GamepadEvent",
+        "WebGLContextEvent",
     ] {
         let sub_proto = rt.create_object_with_proto(Some(event_proto));
         let sub_ctor = create_event_constructor(rt, sub, sub_proto, false);
@@ -383,14 +441,101 @@ pub fn build_event_object(
     obj
 }
 
+pub fn dispatch_event_on_object(
+    rt: &mut JsRuntime,
+    dom: &SharedDom,
+    target_oid: ObjectId,
+    ev_oid: ObjectId,
+) -> Result<bool, JsError> {
+    let event_type = match rt.get_host_data::<EventData>(ev_oid) {
+        Some(ev) => ev.event_type.clone(),
+        None => rt
+            .get_property(ev_oid, "type")
+            .and_then(|v| rt.to_string(&v))
+            .unwrap_or_default(),
+    };
+    let target_val = JsValue::Object(target_oid);
+    let _ = rt.set_property(ev_oid, "target", target_val.clone());
+    let _ = rt.set_property(ev_oid, "currentTarget", target_val.clone());
+    let _ = rt.set_property(ev_oid, "eventPhase", JsValue::Number(2.0));
+    let snapshot: Vec<EventListenerEntry> = dom
+        .borrow()
+        .obj_listeners
+        .get(&target_oid)
+        .map(|l| {
+            l.iter()
+                .filter(|e| e.event_type == event_type)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for entry in snapshot {
+        if is_imm_stopped(rt, ev_oid) {
+            break;
+        }
+        if entry.once {
+            if let Some(list) = dom.borrow_mut().obj_listeners.get_mut(&target_oid) {
+                list.retain(|e| {
+                    !(e.event_type == entry.event_type
+                        && e.callback == entry.callback
+                        && e.capture == entry.capture)
+                });
+            }
+        }
+        if rt.is_callable(&entry.callback) {
+            if let Err(e) = rt.call_function(
+                entry.callback,
+                target_val.clone(),
+                &[JsValue::Object(ev_oid)],
+            ) {
+                if rt.console_lines.len() < 40 {
+                    let msg = crate::dom_env::format_js_error(rt, &e);
+                    rt.console_lines
+                        .push(format!("[ObjEvent({}) error] {}", event_type, msg));
+                }
+            }
+        } else if let Some(h_oid) = entry.callback.as_object() {
+            if let Ok(he) = rt.get_property(h_oid, "handleEvent") {
+                if rt.is_callable(&he) {
+                    if let Err(e) = rt.call_function(
+                        he,
+                        JsValue::Object(h_oid),
+                        &[JsValue::Object(ev_oid)],
+                    ) {
+                        if rt.console_lines.len() < 40 {
+                            let msg = crate::dom_env::format_js_error(rt, &e);
+                            rt.console_lines
+                                .push(format!("[ObjEvent({}) error] {}", event_type, msg));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !is_imm_stopped(rt, ev_oid) {
+        let on_prop = format!("on{}", event_type);
+        if let Ok(handler) = rt.get_property(target_oid, &on_prop) {
+            if rt.is_callable(&handler) {
+                let _ = rt.call_function(handler, target_val, &[JsValue::Object(ev_oid)]);
+            }
+        }
+    }
+    let _ = rt.set_property(ev_oid, "eventPhase", JsValue::Number(0.0));
+    let _ = rt.set_property(ev_oid, "currentTarget", JsValue::Null);
+    let prevented = rt
+        .get_host_data::<EventData>(ev_oid)
+        .map_or(false, |e| e.default_prevented);
+    Ok(!prevented)
+}
+
 pub fn dispatch_event_object(
     rt: &mut JsRuntime,
     dom: &SharedDom,
     target: Option<NodeId>,
     ev_oid: ObjectId,
 ) -> Result<bool, JsError> {
-    let (event_type, bubbles) = match rt.get_host_data::<EventData>(ev_oid) {
-        Some(ev) => (ev.event_type.clone(), ev.bubbles),
+    let (event_type, bubbles, composed) = match rt.get_host_data::<EventData>(ev_oid) {
+        Some(ev) => (ev.event_type.clone(), ev.bubbles, ev.composed),
         None => {
             let et = rt
                 .get_property(ev_oid, "type")
@@ -399,13 +544,16 @@ pub fn dispatch_event_object(
             let b = rt
                 .get_property(ev_oid, "bubbles")
                 .map_or(false, |v| rt.to_boolean(&v));
+            let c = rt
+                .get_property(ev_oid, "composed")
+                .map_or(false, |v| rt.to_boolean(&v));
             rt.set_host_data(
                 ev_oid,
                 EventData {
                     event_type: et.clone(),
                     bubbles: b,
                     cancelable: false,
-                    composed: false,
+                    composed: c,
                     default_prevented: false,
                     propagation_stopped: false,
                     immediate_propagation_stopped: false,
@@ -415,7 +563,7 @@ pub fn dispatch_event_object(
                     path: Vec::new(),
                 },
             );
-            (et, b)
+            (et, b, c)
         }
     };
 
@@ -424,8 +572,20 @@ pub fn dispatch_event_object(
         let mut cur = Some(start);
         while let Some(nid) = cur {
             chain.push(Some(nid));
-            let parent = dom.borrow().doc.node(nid).parent;
-            cur = parent;
+            let next = {
+                let st = dom.borrow();
+                if let Some(p) = st.doc.node(nid).parent {
+                    Some(p)
+                } else if composed {
+                    match st.doc.node(nid).data {
+                        peedle_html::NodeData::ShadowRoot { host, .. } => Some(host),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            cur = next;
         }
         chain.push(None);
     } else {
@@ -546,23 +706,47 @@ fn invoke_listeners(
                 entry.capture,
             );
         }
+        let saved_steps = rt.step_count;
+        let saved_max = rt.max_steps;
+        rt.step_count = 0;
+        rt.max_steps = Some(60_000_000);
         if rt.is_callable(&entry.callback) {
-            let _ = rt.call_function(
-                entry.callback,
+            if let Err(e) = rt.call_function(
+                entry.callback.clone(),
                 current_target.clone(),
                 &[JsValue::Object(ev_oid)],
-            );
+            ) {
+                if rt.console_lines.len() < 40 {
+                    let msg = crate::dom_env::format_js_error(rt, &e);
+                    let src = rt
+                        .to_string(&entry.callback)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(120)
+                        .collect::<String>();
+                    rt.console_lines
+                        .push(format!("[Event({}) error] {} :: fn={}", event_type, msg, src));
+                }
+            }
         } else if let Some(handler_oid) = entry.callback.as_object() {
             if let Ok(he) = rt.get_property(handler_oid, "handleEvent") {
                 if rt.is_callable(&he) {
-                    let _ = rt.call_function(
+                    if let Err(e) = rt.call_function(
                         he,
                         JsValue::Object(handler_oid),
                         &[JsValue::Object(ev_oid)],
-                    );
+                    ) {
+                        if rt.console_lines.len() < 40 {
+                            let msg = crate::dom_env::format_js_error(rt, &e);
+                            rt.console_lines
+                                .push(format!("[Event({}) error] {}", event_type, msg));
+                        }
+                    }
                 }
             }
         }
+        rt.step_count = saved_steps;
+        rt.max_steps = saved_max;
     }
 
     if !capture_only && !is_imm_stopped(rt, ev_oid) {

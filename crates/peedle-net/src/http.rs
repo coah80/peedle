@@ -452,14 +452,16 @@ impl HttpClient {
                 wire.push_str(&format!("{}: {}\r\n", k, v));
             }
         }
+        let has_cl = req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
         if let Some(ref body) = req.body {
-            if !req
-                .headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-            {
+            if !has_cl {
                 wire.push_str(&format!("Content-Length: {}\r\n", body.len()));
             }
+        } else if !has_cl && matches!(req.method, HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch) {
+            wire.push_str("Content-Length: 0\r\n");
         }
         wire.push_str("\r\n");
 

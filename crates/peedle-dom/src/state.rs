@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 pub type SharedOriginStorage = Arc<Mutex<HashMap<String, HashMap<String, String>>>>;
 
 use peedle_css::{
-    compute_styles, parse_stylesheet, restyle_subtrees, style_affects_layout, CalcContext,
-    StyleMap, Stylesheet, Viewport,
+    compute_styles_indexed, parse_stylesheet, restyle_subtrees_indexed, style_affects_layout,
+    CalcContext, CompiledStyleIndex, StyleMap, Stylesheet, Viewport,
 };
 use peedle_html::{Document, NodeId};
 use peedle_js::{JsValue, ObjectId};
@@ -46,6 +46,7 @@ pub struct MutationRecordData {
 
 #[derive(Clone, Debug)]
 pub struct MutationObserverEntry {
+    pub observer_obj: ObjectId,
     pub callback: JsValue,
     pub targets: Vec<MutationTarget>,
     pub records: Vec<MutationRecordData>,
@@ -106,11 +107,17 @@ pub struct RangeHandle(pub Rc<RefCell<RangeData>>);
 pub struct DomState {
     pub doc: Document,
     pub url: String,
-    pub external_stylesheets: HashMap<NodeId, Stylesheet>,
-    pub cssom_stylesheets: HashMap<NodeId, Stylesheet>,
-    pub stylesheets: Vec<Stylesheet>,
+    pub external_stylesheets: HashMap<NodeId, Rc<Stylesheet>>,
+    pub cssom_stylesheets: HashMap<NodeId, Rc<Stylesheet>>,
+    pub inline_style_cache: HashMap<NodeId, (String, Rc<Stylesheet>)>,
+    pub stylesheets: Vec<Rc<Stylesheet>>,
+    pub indexed_sheets: Vec<Rc<Stylesheet>>,
+    pub style_index: Option<CompiledStyleIndex>,
     pub styles: StyleMap,
     pub layout: LayoutTree,
+    pub layout_version: u64,
+    pub last_observer_flush_ms: u64,
+    pub active_observers: Vec<ObjectId>,
     pub image_sizes: HashMap<String, (u32, u32)>,
     pub canvases: HashMap<NodeId, Canvas2D>,
     pub viewport_w: f32,
@@ -121,18 +128,28 @@ pub struct DomState {
     pub dark_mode: bool,
     pub dirty_style: bool,
     pub dirty_layout: bool,
+    pub paint_dirty: bool,
     pub stylesheets_dirty: bool,
+    pub dirty_style_roots: Option<Vec<NodeId>>,
     pub ready_state: String,
     pub node_wrappers: HashMap<NodeId, ObjectId>,
     pub document_obj: Option<ObjectId>,
+    pub html_all_obj: Option<ObjectId>,
     pub listeners: HashMap<NodeId, Vec<EventListenerEntry>>,
     pub window_listeners: Vec<EventListenerEntry>,
+    pub obj_listeners: HashMap<ObjectId, Vec<EventListenerEntry>>,
     pub timers: Vec<TimerEntry>,
     pub next_timer_id: u32,
     pub now_ms: u64,
     pub message_queue: Vec<(JsValue, JsValue)>,
     pub mutation_observers: Vec<MutationObserverEntry>,
     pub custom_elements: HashMap<String, ObjectId>,
+    pub upgraded_elements: HashSet<NodeId>,
+    pub custom_element_upgrade_stack: Vec<NodeId>,
+    pub custom_element_when_defined: HashMap<String, Vec<ObjectId>>,
+    pub pending_script_loads: Vec<NodeId>,
+    pub executed_scripts: HashSet<NodeId>,
+    pub pending_stylesheet_loads: Vec<NodeId>,
     pub local_storage: HashMap<String, String>,
     pub session_storage: HashMap<String, String>,
     pub origin_storage: Option<SharedOriginStorage>,
@@ -140,7 +157,14 @@ pub struct DomState {
     pub history_index: usize,
     pub client: HttpClient,
     pub blobs: BlobStore,
+    pub mse_urls: HashMap<String, ObjectId>,
+    pub mse_streams: HashMap<NodeId, peedle_media::SharedMseStream>,
+    pub pending_mse_opens: Vec<(ObjectId, NodeId)>,
+    pub pending_sb_updates: Vec<ObjectId>,
+    pub pending_media_events: Vec<(NodeId, &'static str)>,
     pub protos: Option<DomPrototypes>,
+    pub html_tag_protos: HashMap<&'static str, ObjectId>,
+    pub html_media_proto: Option<ObjectId>,
     pub focused_node: Option<NodeId>,
     pub pending_navigation: Option<String>,
     pub pending_new_tabs: Vec<String>,
@@ -149,6 +173,9 @@ pub struct DomState {
     pub pending_subdoc_loads: Vec<NodeId>,
     pub xml_documents: HashSet<NodeId>,
     pub xml_elements: HashSet<NodeId>,
+    pub inert_documents: HashSet<NodeId>,
+    pub template_inert_doc: Option<NodeId>,
+    pub node_owner_doc: HashMap<NodeId, NodeId>,
     pub custom_namespaces: HashMap<NodeId, Option<String>>,
     pub current_script: Option<NodeId>,
     pub open_doc_buffers: HashMap<NodeId, String>,
@@ -166,9 +193,15 @@ impl DomState {
             url: url.clone(),
             external_stylesheets: HashMap::new(),
             cssom_stylesheets: HashMap::new(),
+            inline_style_cache: HashMap::new(),
             stylesheets: Vec::new(),
+            indexed_sheets: Vec::new(),
+            style_index: None,
             styles: StyleMap::default(),
             layout: LayoutTree::default(),
+            layout_version: 0,
+            last_observer_flush_ms: 0,
+            active_observers: Vec::new(),
             image_sizes: HashMap::new(),
             canvases: HashMap::new(),
             viewport_w,
@@ -179,18 +212,28 @@ impl DomState {
             dark_mode: false,
             dirty_style: true,
             dirty_layout: true,
+            paint_dirty: false,
             stylesheets_dirty: true,
+            dirty_style_roots: None,
             ready_state: "loading".to_string(),
             node_wrappers: HashMap::new(),
             document_obj: None,
+            html_all_obj: None,
             listeners: HashMap::new(),
             window_listeners: Vec::new(),
+            obj_listeners: HashMap::new(),
             timers: Vec::new(),
             next_timer_id: 1,
             now_ms: 0,
             message_queue: Vec::new(),
             mutation_observers: Vec::new(),
             custom_elements: HashMap::new(),
+            upgraded_elements: HashSet::new(),
+            custom_element_upgrade_stack: Vec::new(),
+            custom_element_when_defined: HashMap::new(),
+            pending_script_loads: Vec::new(),
+            executed_scripts: HashSet::new(),
+            pending_stylesheet_loads: Vec::new(),
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
             origin_storage: None,
@@ -198,7 +241,14 @@ impl DomState {
             history_index: 0,
             client,
             blobs: BlobStore::new(),
+            mse_urls: HashMap::new(),
+            mse_streams: HashMap::new(),
+            pending_mse_opens: Vec::new(),
+            pending_sb_updates: Vec::new(),
+            pending_media_events: Vec::new(),
             protos: None,
+            html_tag_protos: HashMap::new(),
+            html_media_proto: None,
             focused_node: None,
             pending_navigation: None,
             pending_new_tabs: Vec::new(),
@@ -207,6 +257,9 @@ impl DomState {
             pending_subdoc_loads: Vec::new(),
             xml_documents: HashSet::new(),
             xml_elements: HashSet::new(),
+            inert_documents: HashSet::new(),
+            template_inert_doc: None,
+            node_owner_doc: HashMap::new(),
             custom_namespaces: HashMap::new(),
             current_script: None,
             open_doc_buffers: HashMap::new(),
@@ -255,6 +308,24 @@ impl DomState {
         if let Some(doc_obj) = self.document_obj {
             roots.push(doc_obj);
         }
+        if let Some(all_obj) = self.html_all_obj {
+            roots.push(all_obj);
+        }
+        if let Some(mp) = self.html_media_proto {
+            roots.push(mp);
+        }
+        for &oid in self.html_tag_protos.values() {
+            roots.push(oid);
+        }
+        for &oid in self.mse_urls.values() {
+            roots.push(oid);
+        }
+        for &(oid, _) in &self.pending_mse_opens {
+            roots.push(oid);
+        }
+        for &oid in &self.pending_sb_updates {
+            roots.push(oid);
+        }
         for &oid in self.node_wrappers.values() {
             roots.push(oid);
         }
@@ -265,6 +336,12 @@ impl DomState {
         }
         for entry in &self.window_listeners {
             push_val(&entry.callback, roots);
+        }
+        for (&oid, list) in &self.obj_listeners {
+            roots.push(oid);
+            for entry in list {
+                push_val(&entry.callback, roots);
+            }
         }
         for timer in &self.timers {
             push_val(&timer.callback, roots);
@@ -277,10 +354,19 @@ impl DomState {
             push_val(origin, roots);
         }
         for obs in &self.mutation_observers {
+            roots.push(obs.observer_obj);
             push_val(&obs.callback, roots);
+        }
+        for &oid in &self.active_observers {
+            roots.push(oid);
         }
         for &oid in self.custom_elements.values() {
             roots.push(oid);
+        }
+        for list in self.custom_element_when_defined.values() {
+            for &pid in list {
+                roots.push(pid);
+            }
         }
         for (_, state) in &self.history_stack {
             push_val(state, roots);
@@ -296,18 +382,218 @@ impl DomState {
         self.dirty_style = true;
         self.dirty_layout = true;
         self.stylesheets_dirty = true;
+        self.dirty_style_roots = None;
+    }
+
+    pub fn mark_style_dirty(&mut self) {
+        self.dirty_style = true;
+        self.dirty_layout = true;
+        self.dirty_style_roots = None;
+    }
+
+    pub fn mark_node_style_dirty(&mut self, nid: NodeId) {
+        if !self.is_connected(nid) {
+            return;
+        }
+        self.dirty_layout = true;
+        self.queue_dirty_style_root(nid);
+    }
+
+    pub fn mark_node_paint_style_dirty(&mut self, nid: NodeId) {
+        if !self.is_connected(nid) {
+            return;
+        }
+        self.paint_dirty = true;
+        self.queue_dirty_style_root(nid);
+    }
+
+    fn queue_dirty_style_root(&mut self, nid: NodeId) {
+        if !self.dirty_style {
+            self.dirty_style = true;
+            self.dirty_style_roots = Some(vec![nid]);
+        } else if let Some(ref mut roots) = self.dirty_style_roots {
+            if roots.contains(&nid) {
+                return;
+            }
+            let mut anc = self.doc.node(nid).parent;
+            let mut depth = 0usize;
+            while let Some(p) = anc {
+                if roots.contains(&p) {
+                    return;
+                }
+                depth += 1;
+                if depth > 64 {
+                    break;
+                }
+                anc = self.doc.node(p).parent;
+            }
+            if roots.len() >= 128 {
+                self.dirty_style_roots = None;
+            } else {
+                roots.push(nid);
+            }
+        }
+    }
+
+    fn mark_has_ancestors_dirty(&mut self, nid: NodeId) {
+        let Some(ref idx) = self.style_index else {
+            self.mark_style_dirty();
+            return;
+        };
+        if !idx.has_has_selector() {
+            return;
+        }
+        if idx.has_universal_has_subject() {
+            self.mark_style_dirty();
+            return;
+        }
+        let mut matches = Vec::new();
+        let mut cur = self.doc.node(nid).parent;
+        let mut depth = 0usize;
+        while let Some(p) = cur {
+            if let Some(el) = self.doc.element(p) {
+                if idx.matches_has_subject(el) {
+                    matches.push(p);
+                }
+            }
+            depth += 1;
+            if depth > 128 {
+                break;
+            }
+            cur = self.doc.node(p).parent;
+        }
+        for m in matches {
+            self.mark_node_style_dirty(m);
+        }
+    }
+
+    pub fn is_connected(&self, nid: NodeId) -> bool {
+        let mut cur = nid;
+        let mut guard = 0usize;
+        while guard < 1024 {
+            guard += 1;
+            if cur == self.doc.root {
+                return true;
+            }
+            if let Some(p) = self.doc.node(cur).parent {
+                cur = p;
+                continue;
+            }
+            if let peedle_html::NodeData::ShadowRoot { host, .. } = self.doc.node(cur).data {
+                cur = host;
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    pub fn get_or_create_template_inert_doc(&mut self) -> NodeId {
+        if let Some(id) = self.template_inert_doc {
+            return id;
+        }
+        let sub = self.doc.create_sub_document();
+        for c in self.doc.children(sub) {
+            self.doc.detach(c);
+        }
+        self.inert_documents.insert(sub);
+        self.template_inert_doc = Some(sub);
+        sub
+    }
+
+    pub fn mark_stylesheets_dirty(&mut self) {
+        if !self.dirty_style {
+            self.dirty_style = true;
+            self.dirty_layout = true;
+            self.dirty_style_roots = Some(Vec::new());
+        } else {
+            self.dirty_layout = true;
+        }
+        self.stylesheets_dirty = true;
+    }
+
+    pub fn mark_text_dirty(&mut self, nid: NodeId, emptiness_changed: bool) {
+        if !self.is_connected(nid) {
+            return;
+        }
+        if self.node_affects_stylesheets(nid) {
+            self.mark_stylesheets_dirty();
+            return;
+        }
+        self.dirty_layout = true;
+        if emptiness_changed {
+            if let Some(p) = self.doc.node(nid).parent {
+                self.mark_node_style_dirty(p);
+            }
+        }
     }
 
     pub fn mark_dirty_for(&mut self, nid: NodeId) {
-        let mut cur = nid;
-        while let Some(p) = self.doc.node(cur).parent {
-            cur = p;
+        if self.is_connected(nid) {
+            if self.node_affects_stylesheets(nid) {
+                self.mark_stylesheets_dirty();
+            } else if self.style_index.is_some() {
+                self.mark_node_style_dirty(nid);
+                self.mark_has_ancestors_dirty(nid);
+            } else {
+                self.mark_style_dirty();
+            }
         }
-        if cur == self.doc.root {
-            self.dirty_style = true;
-            self.dirty_layout = true;
-            self.stylesheets_dirty = true;
+    }
+
+    pub fn mark_dirty_for_inserted(&mut self, parent: NodeId, inserted: NodeId) {
+        if self.is_connected(parent) {
+            if self.node_affects_stylesheets(parent) || self.subtree_affects_stylesheets(inserted) {
+                self.mark_stylesheets_dirty();
+            } else if self.style_index.is_some() {
+                self.mark_node_style_dirty(parent);
+                self.mark_has_ancestors_dirty(parent);
+            } else {
+                self.mark_style_dirty();
+            }
         }
+    }
+
+    pub fn subtree_affects_stylesheets_pub(&self, root: NodeId) -> bool {
+        self.subtree_affects_stylesheets(root)
+    }
+
+    pub fn node_affects_stylesheets_pub(&self, nid: NodeId) -> bool {
+        self.node_affects_stylesheets(nid)
+    }
+
+    fn subtree_affects_stylesheets(&self, root: NodeId) -> bool {
+        if let Some(el) = self.doc.element(root) {
+            if el.is_html() && (el.tag_is("style") || el.tag_is("link")) {
+                return true;
+            }
+        }
+        for d in self.doc.descendants(root) {
+            if let Some(el) = self.doc.element(d) {
+                if el.is_html() && (el.tag_is("style") || el.tag_is("link")) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn node_affects_stylesheets(&self, nid: NodeId) -> bool {
+        let mut cur = Some(nid);
+        let mut depth = 0usize;
+        while let Some(id) = cur {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            if let Some(el) = self.doc.element(id) {
+                if el.is_html() && (el.tag_is("style") || el.tag_is("link")) {
+                    return true;
+                }
+            }
+            cur = self.doc.node(id).parent;
+        }
+        false
     }
 
     pub fn has_event_listener(&self, event_type: &str) -> bool {
@@ -323,43 +609,226 @@ impl DomState {
             .any(|list| list.iter().any(|e| e.event_type == event_type))
     }
 
+    pub fn mark_attr_dirty(
+        &mut self,
+        nid: NodeId,
+        attr_name: &str,
+        old_val: Option<&str>,
+        new_val: Option<&str>,
+    ) {
+        if !self.is_connected(nid) {
+            return;
+        }
+        if self.node_affects_stylesheets(nid) {
+            self.mark_stylesheets_dirty();
+            return;
+        }
+        if attr_name.eq_ignore_ascii_case("style") {
+            self.mark_node_style_dirty(nid);
+            return;
+        }
+        if let Some(ref idx) = self.style_index {
+            if !idx.attr_affects_siblings(attr_name) {
+                let mut sib_hit = false;
+                if attr_name.eq_ignore_ascii_case("class") {
+                    if let Some(ov) = old_val {
+                        for c in ov.split_ascii_whitespace() {
+                            if idx.class_affects_siblings(c) {
+                                sib_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !sib_hit {
+                        if let Some(nv) = new_val {
+                            for c in nv.split_ascii_whitespace() {
+                                if idx.class_affects_siblings(c) {
+                                    sib_hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !sib_hit {
+                    self.mark_node_style_dirty(nid);
+                    return;
+                }
+            }
+            if let Some(p) = self.doc.node(nid).parent {
+                self.mark_node_style_dirty(p);
+            } else {
+                self.mark_node_style_dirty(nid);
+            }
+            self.mark_has_ancestors_dirty(nid);
+            return;
+        }
+        self.mark_style_dirty();
+    }
+
+    pub fn ensure_style_index(&mut self) {
+        let vp = Viewport {
+            width: self.viewport_w,
+            height: self.viewport_h,
+            dark_mode: self.dark_mode,
+        };
+        let vp_changed = self
+            .style_index
+            .as_ref()
+            .map_or(true, |idx| idx.viewport != vp);
+        let need_collect = self.stylesheets_dirty || self.stylesheets.is_empty();
+        if need_collect {
+            self.collect_inline_stylesheets();
+            self.stylesheets_dirty = false;
+            if !vp_changed && self.style_index.is_some() {
+                let old_len = self.indexed_sheets.len();
+                let new_len = self.stylesheets.len();
+                let same_prefix = new_len >= old_len
+                    && self
+                        .indexed_sheets
+                        .iter()
+                        .zip(self.stylesheets.iter())
+                        .all(|(a, b)| Rc::ptr_eq(a, b));
+                if same_prefix && new_len == old_len {
+                    return;
+                }
+                if same_prefix && new_len > old_len {
+                    let mut full = false;
+                    let mut tags = HashSet::new();
+                    let mut classes = HashSet::new();
+                    let mut ids = HashSet::new();
+                    if let Some(ref mut idx) = self.style_index {
+                        for sheet in &self.stylesheets[old_len..] {
+                            let keys = idx.append_sheet(sheet);
+                            if keys.full_restyle {
+                                full = true;
+                            }
+                            tags.extend(keys.tags);
+                            classes.extend(keys.classes);
+                            ids.extend(keys.ids);
+                        }
+                    }
+                    self.indexed_sheets = self.stylesheets.clone();
+                    if full || self.styles.styles.is_empty() {
+                        self.dirty_style_roots = None;
+                    } else {
+                        let mut matched = Vec::new();
+                        let mut stack = vec![self.doc.root];
+                        while let Some(nid) = stack.pop() {
+                            if let Some(el) = self.doc.element(nid) {
+                                let hit = el.id().map_or(false, |id| ids.contains(id))
+                                    || (!classes.is_empty()
+                                        && el.class_list().iter().any(|c| classes.contains(*c)))
+                                    || (!tags.is_empty()
+                                        && tags.contains(&el.tag_name.to_ascii_lowercase()));
+                                if hit {
+                                    matched.push(nid);
+                                }
+                                if let Some(sr) = el.shadow_root {
+                                    stack.push(sr);
+                                }
+                            }
+                            let mut c = self.doc.node(nid).last_child;
+                            while let Some(ch) = c {
+                                stack.push(ch);
+                                c = self.doc.node(ch).prev_sibling;
+                            }
+                        }
+                        if matched.len() > 128 {
+                            self.dirty_style_roots = None;
+                        } else if !matched.is_empty() {
+                            for m in matched {
+                                self.mark_node_style_dirty(m);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            self.style_index = None;
+            self.dirty_style_roots = None;
+        }
+        if self.style_index.is_none() || vp_changed {
+            self.style_index = Some(CompiledStyleIndex::build(&self.stylesheets, vp));
+            self.indexed_sheets = self.stylesheets.clone();
+            self.dirty_style_roots = None;
+        }
+    }
+
+    fn patch_layout_box_styles(&mut self, updated: &[NodeId]) {
+        self.paint_dirty = true;
+        for &nid in updated {
+            if let (Some(new_s), Some(&bid)) =
+                (self.styles.styles.get(&nid), self.layout.node_to_box.get(&nid))
+            {
+                let kids = self.layout.boxes[bid.0].children.clone();
+                self.layout.boxes[bid.0].style = new_s.clone();
+                for cid in kids {
+                    if matches!(self.layout.boxes[cid.0].kind, peedle_layout::BoxKind::Text(_)) {
+                        let ts = &mut self.layout.boxes[cid.0].style;
+                        ts.color = new_s.color;
+                        ts.text_decoration_line = new_s.text_decoration_line;
+                        ts.text_decoration_color = new_s.text_decoration_color;
+                        ts.text_decoration_style = new_s.text_decoration_style;
+                        ts.text_shadow = new_s.text_shadow.clone();
+                        ts.visibility = new_s.visibility;
+                        ts.cursor = new_s.cursor;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn ensure_styles(&mut self) {
         if self.dirty_style {
-            if self.stylesheets_dirty || self.stylesheets.is_empty() {
-                self.collect_inline_stylesheets();
-                self.stylesheets_dirty = false;
+            self.ensure_style_index();
+            let idx = self.style_index.as_ref().unwrap();
+            if let Some(roots) = self.dirty_style_roots.take() {
+                if !self.styles.styles.is_empty() {
+                    let updated = restyle_subtrees_indexed(&self.doc, &roots, idx, &mut self.styles);
+                    self.dirty_style = false;
+                    if !self.dirty_layout {
+                        if self.layout.boxes.is_empty() {
+                            self.dirty_layout = true;
+                        } else {
+                            self.patch_layout_box_styles(&updated);
+                        }
+                    }
+                    return;
+                }
             }
-            self.styles = compute_styles(
-                &self.doc,
-                &self.stylesheets,
-                Viewport {
-                    width: self.viewport_w,
-                    height: self.viewport_h,
-                    dark_mode: self.dark_mode,
-                },
-            );
+            self.styles = compute_styles_indexed(&self.doc, idx);
             self.dirty_style = false;
             self.dirty_layout = true;
         }
     }
 
     pub fn invalidate_style_owner(&mut self, nid: NodeId) {
+        let mut touched_style = false;
         let mut cur = Some(nid);
         while let Some(id) = cur {
-            if self.cssom_stylesheets.contains_key(&id) {
-                self.cssom_stylesheets.remove(&id);
+            if self.cssom_stylesheets.remove(&id).is_some() {
+                touched_style = true;
+            }
+            if let Some(el) = self.doc.element(id) {
+                if el.is_html() && (el.tag_is("style") || el.tag_is("link")) {
+                    touched_style = true;
+                }
             }
             cur = self.doc.node(id).parent;
         }
-        self.stylesheets_dirty = true;
+        if touched_style {
+            self.stylesheets_dirty = true;
+            self.dirty_style_roots = None;
+        }
     }
 
     pub fn stylesheet_for_node(&self, nid: NodeId) -> Option<Stylesheet> {
         if let Some(sheet) = self.cssom_stylesheets.get(&nid) {
-            return Some(sheet.clone());
+            return Some((**sheet).clone());
         }
         if let Some(ext) = self.external_stylesheets.get(&nid) {
-            return Some(ext.clone());
+            return Some((**ext).clone());
         }
         if let Some(el) = self.doc.element(nid) {
             if el.is_html() && el.tag_is("style") {
@@ -408,18 +877,9 @@ impl DomState {
                 old_after.insert(nid, self.styles.after_styles.get(&nid).cloned());
             }
         }
-        let vp = Viewport {
-            width: self.viewport_w,
-            height: self.viewport_h,
-            dark_mode: self.dark_mode,
-        };
-        let updated = restyle_subtrees(
-            &self.doc,
-            changed_roots,
-            &self.stylesheets,
-            vp,
-            &mut self.styles,
-        );
+        self.ensure_style_index();
+        let idx = self.style_index.as_ref().unwrap();
+        let updated = restyle_subtrees_indexed(&self.doc, changed_roots, idx, &mut self.styles);
         let mut any_visual_change = false;
         for nid in &updated {
             let new_b = self.styles.before_styles.get(nid);
@@ -472,27 +932,39 @@ impl DomState {
     }
 
     pub fn collect_inline_stylesheets(&mut self) {
-        self.stylesheets = self.collect_stylesheets_for_root(self.doc.root);
+        let mut out = Vec::new();
+        let desc = self.doc.descendants(self.doc.root);
+        for nid in desc {
+            if let Some(sheet) = self.cssom_stylesheets.get(&nid) {
+                out.push(Rc::clone(sheet));
+                continue;
+            }
+            if let Some(ext) = self.external_stylesheets.get(&nid) {
+                out.push(Rc::clone(ext));
+                continue;
+            }
+            let is_style = self
+                .doc
+                .element(nid)
+                .map_or(false, |el| el.is_html() && el.tag_is("style"));
+            if is_style {
+                let css = self.doc.text_content(nid);
+                if let Some((cached_css, cached_sheet)) = self.inline_style_cache.get(&nid) {
+                    if *cached_css == css {
+                        out.push(Rc::clone(cached_sheet));
+                        continue;
+                    }
+                }
+                let parsed = Rc::new(parse_stylesheet(&css));
+                self.inline_style_cache.insert(nid, (css, Rc::clone(&parsed)));
+                out.push(parsed);
+            }
+        }
+        self.stylesheets = out;
     }
 
     pub fn ensure_layout(&mut self) {
-        if self.dirty_style {
-            if self.stylesheets_dirty || self.stylesheets.is_empty() {
-                self.collect_inline_stylesheets();
-                self.stylesheets_dirty = false;
-            }
-            self.styles = compute_styles(
-                &self.doc,
-                &self.stylesheets,
-                Viewport {
-                    width: self.viewport_w,
-                    height: self.viewport_h,
-                    dark_mode: self.dark_mode,
-                },
-            );
-            self.dirty_style = false;
-            self.dirty_layout = true;
-        }
+        self.ensure_styles();
         if self.dirty_layout {
             let mut effective_sizes = self.image_sizes.clone();
             for &host_id in self.sub_documents.keys() {
@@ -512,6 +984,7 @@ impl DomState {
                 self.viewport_h,
             );
             self.dirty_layout = false;
+            self.layout_version = self.layout_version.wrapping_add(1);
         }
     }
 
@@ -569,20 +1042,39 @@ impl DomState {
     }
 
     pub fn queue_subdoc_loads_in(&mut self, root: NodeId) {
-        let connected = root == self.doc.root || self.doc.is_ancestor(self.doc.root, root);
-        if !connected {
+        if !self.is_connected(root) {
             return;
         }
         let mut candidates = vec![root];
         candidates.extend(self.doc.descendants(root));
         for cid in candidates {
-            let is_embed = self.doc.element(cid).map_or(false, |e| {
-                e.is_html() && (e.tag_is("iframe") || e.tag_is("object"))
-            });
+            let (is_embed, is_script, is_stylesheet_link) = self.doc.element(cid).map_or(
+                (false, false, false),
+                |e| {
+                    let embed = e.is_html() && (e.tag_is("iframe") || e.tag_is("object"));
+                    let script = e.is_html() && e.tag_is("script");
+                    let link = e.is_html()
+                        && e.tag_is("link")
+                        && e.get_attr("rel")
+                            .map_or(false, |r| r.eq_ignore_ascii_case("stylesheet"))
+                        && e.get_attr("href").map_or(false, |h| !h.trim().is_empty());
+                    (embed, script, link)
+                },
+            );
             if is_embed {
                 self.sub_documents.remove(&cid);
                 if !self.pending_subdoc_loads.contains(&cid) {
                     self.pending_subdoc_loads.push(cid);
+                }
+            } else if is_script {
+                if !self.executed_scripts.contains(&cid) && !self.pending_script_loads.contains(&cid) {
+                    self.pending_script_loads.push(cid);
+                }
+            } else if is_stylesheet_link {
+                if !self.external_stylesheets.contains_key(&cid)
+                    && !self.pending_stylesheet_loads.contains(&cid)
+                {
+                    self.pending_stylesheet_loads.push(cid);
                 }
             }
         }

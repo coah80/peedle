@@ -259,6 +259,100 @@ pub fn parse_mp4_video_track(data: &[u8]) -> Option<Mp4VideoTrack> {
     })
 }
 
+pub fn probe_mp4_buffered_range(data: &[u8]) -> Option<(f64, f64, u32, u32)> {
+    let mut chosen: Option<TrackBuild> = None;
+    let mut movie_timescale = 1000u32;
+    let mut movie_duration = 0u64;
+    let mut trex_list: Vec<TrexDefaults> = Vec::new();
+    let mut moof_ranges: Vec<(usize, &[u8])> = Vec::new();
+
+    for bx in BoxIter::new(data) {
+        if &bx.kind == b"moov" {
+            for child in BoxIter::new(bx.payload) {
+                match &child.kind {
+                    b"mvhd" => {
+                        let p = child.payload;
+                        if !p.is_empty() {
+                            if p[0] == 1 && p.len() >= 32 {
+                                movie_timescale = read_u32(p, 20).unwrap_or(1000).max(1);
+                                movie_duration = read_u64(p, 24).unwrap_or(0);
+                            } else if p[0] == 0 && p.len() >= 20 {
+                                movie_timescale = read_u32(p, 12).unwrap_or(1000).max(1);
+                                movie_duration = read_u32(p, 16).unwrap_or(0) as u64;
+                            }
+                        }
+                    }
+                    b"trak" => {
+                        let mut tb = TrackBuild::default();
+                        parse_trak(child.payload, &mut tb);
+                        if &tb.handler == b"vide" || &tb.handler == b"soun" {
+                            if chosen.is_none() || &tb.handler == b"vide" {
+                                chosen = Some(tb);
+                            }
+                        }
+                    }
+                    b"mvex" => {
+                        for mv in BoxIter::new(child.payload) {
+                            if &mv.kind == b"trex" && mv.payload.len() >= 24 {
+                                let p = mv.payload;
+                                trex_list.push(TrexDefaults {
+                                    track_id: read_u32(p, 4).unwrap_or(0),
+                                    default_sample_duration: read_u32(p, 12).unwrap_or(0),
+                                    default_sample_size: read_u32(p, 16).unwrap_or(0),
+                                    default_sample_flags: read_u32(p, 20).unwrap_or(0),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if &bx.kind == b"moof" {
+            moof_ranges.push((bx.start, bx.payload));
+        }
+    }
+
+    let tb = chosen?;
+    let ts = tb.timescale.max(1) as f64;
+    let mut samples = build_stbl_samples(&tb, ts);
+    let mut running_dts: u64 = 0;
+    if !moof_ranges.is_empty() {
+        let trex = trex_list
+            .iter()
+            .find(|t| t.track_id == tb.track_id)
+            .copied()
+            .unwrap_or_default();
+        for (moof_start, moof_payload) in moof_ranges {
+            parse_moof(
+                moof_start,
+                moof_payload,
+                tb.track_id,
+                &trex,
+                ts,
+                data.len(),
+                &mut running_dts,
+                &mut samples,
+            );
+        }
+    }
+    let buffered_end = if running_dts > 0 {
+        running_dts as f64 / ts
+    } else {
+        samples
+            .iter()
+            .map(|s| s.pts_sec)
+            .fold(0.0f64, f64::max)
+    };
+    let dur = if tb.duration > 0 {
+        tb.duration as f64 / ts
+    } else if movie_duration > 0 {
+        movie_duration as f64 / (movie_timescale.max(1) as f64)
+    } else {
+        buffered_end
+    };
+    Some((buffered_end, dur.max(buffered_end), tb.width, tb.height))
+}
+
 fn parse_trak(payload: &[u8], tb: &mut TrackBuild) {
     for bx in BoxIter::new(payload) {
         match &bx.kind {
@@ -759,4 +853,224 @@ pub fn sample_to_annex_b(
         wrote_nal = true;
     }
     wrote_nal
+}
+
+fn read_ebml_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let b0 = *data.get(pos)?;
+    if b0 == 0 {
+        return None;
+    }
+    let len = b0.leading_zeros() as usize + 1;
+    if len > 4 || pos + len > data.len() {
+        return None;
+    }
+    let mut val = 0u32;
+    for i in 0..len {
+        val = (val << 8) | (data[pos + i] as u32);
+    }
+    Some((val, pos + len))
+}
+
+fn read_ebml_size(data: &[u8], pos: usize) -> Option<(Option<usize>, usize)> {
+    let b0 = *data.get(pos)?;
+    if b0 == 0 {
+        return None;
+    }
+    let len = b0.leading_zeros() as usize + 1;
+    if len > 8 || pos + len > data.len() {
+        return None;
+    }
+    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mut val = (b0 & mask) as u64;
+    let mut all_ones = (b0 & mask) == mask;
+    for i in 1..len {
+        let b = data[pos + i];
+        val = (val << 8) | (b as u64);
+        if b != 0xFF {
+            all_ones = false;
+        }
+    }
+    if all_ones {
+        Some((None, pos + len))
+    } else {
+        Some((Some(val as usize), pos + len))
+    }
+}
+
+fn read_ebml_uint(slice: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &b in slice.iter().take(8) {
+        v = (v << 8) | (b as u64);
+    }
+    v
+}
+
+fn read_ebml_float(slice: &[u8]) -> Option<f64> {
+    if slice.len() == 4 {
+        let bits = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
+        Some(f32::from_bits(bits) as f64)
+    } else if slice.len() == 8 {
+        let bits = u64::from_be_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]);
+        Some(f64::from_bits(bits))
+    } else {
+        None
+    }
+}
+
+pub fn probe_webm_buffered_range(data: &[u8]) -> Option<(f64, f64)> {
+    if data.len() < 16 {
+        return None;
+    }
+    let mut timescale_ns = 1_000_000.0f64;
+    let mut info_duration_sec = 0.0f64;
+    let mut max_end_sec = 0.0f64;
+    let mut saw_ebml = false;
+    let mut pos = 0usize;
+    let len = data.len();
+
+    while pos + 2 <= len {
+        let Some((id, p1)) = read_ebml_id(data, pos) else {
+            pos += 1;
+            continue;
+        };
+        let Some((sz_opt, p2)) = read_ebml_size(data, p1) else {
+            pos += 1;
+            continue;
+        };
+        match id {
+            0x1A45_DFA3 => {
+                saw_ebml = true;
+                let end = sz_opt.map(|s| p2.saturating_add(s).min(len)).unwrap_or(p2);
+                pos = end;
+            }
+            0x1853_8067 => {
+                saw_ebml = true;
+                pos = p2;
+            }
+            0x1549_A966 => {
+                saw_ebml = true;
+                let end = sz_opt.map(|s| p2.saturating_add(s).min(len)).unwrap_or(len);
+                let mut ip = p2;
+                while ip + 2 <= end {
+                    let Some((cid, cp1)) = read_ebml_id(data, ip) else {
+                        break;
+                    };
+                    let Some((csz_opt, cp2)) = read_ebml_size(data, cp1) else {
+                        break;
+                    };
+                    let csz = csz_opt.unwrap_or(0);
+                    let cend = cp2.saturating_add(csz).min(end);
+                    if cid == 0x2AD7B1 {
+                        let v = read_ebml_uint(&data[cp2..cend]);
+                        if v > 0 {
+                            timescale_ns = v as f64;
+                        }
+                    } else if cid == 0x4489 {
+                        if let Some(d) = read_ebml_float(&data[cp2..cend]) {
+                            if d.is_finite() && d > 0.0 {
+                                info_duration_sec = d * timescale_ns / 1e9;
+                            }
+                        }
+                    }
+                    if cend <= ip {
+                        break;
+                    }
+                    ip = cend;
+                }
+                pos = end;
+            }
+            0x1F43_B675 => {
+                saw_ebml = true;
+                let end = sz_opt.map(|s| p2.saturating_add(s).min(len)).unwrap_or(len);
+                let mut cp = p2;
+                let mut cluster_tc = 0u64;
+                let mut max_rel_tc = 0i64;
+                let mut saw_block = false;
+                while cp + 2 <= end {
+                    let Some((cid, cp1)) = read_ebml_id(data, cp) else {
+                        break;
+                    };
+                    let Some((csz_opt, cp2)) = read_ebml_size(data, cp1) else {
+                        break;
+                    };
+                    let csz = csz_opt.unwrap_or(0);
+                    let cend = cp2.saturating_add(csz).min(end);
+                    if cid == 0xE7 {
+                        cluster_tc = read_ebml_uint(&data[cp2..cend]);
+                    } else if cid == 0xA3 {
+                        if let Some((_, bp)) = read_ebml_size(data, cp2) {
+                            if bp + 2 <= cend {
+                                let rel = i16::from_be_bytes([data[bp], data[bp + 1]]) as i64;
+                                if rel > max_rel_tc {
+                                    max_rel_tc = rel;
+                                }
+                                saw_block = true;
+                            }
+                        }
+                    } else if cid == 0xA0 {
+                        let mut gp = cp2;
+                        while gp + 2 <= cend {
+                            let Some((gid, gp1)) = read_ebml_id(data, gp) else {
+                                break;
+                            };
+                            let Some((gsz_opt, gp2)) = read_ebml_size(data, gp1) else {
+                                break;
+                            };
+                            let gsz = gsz_opt.unwrap_or(0);
+                            let gend = gp2.saturating_add(gsz).min(cend);
+                            if gid == 0xA1 {
+                                if let Some((_, bp)) = read_ebml_size(data, gp2) {
+                                    if bp + 2 <= gend {
+                                        let rel =
+                                            i16::from_be_bytes([data[bp], data[bp + 1]]) as i64;
+                                        if rel > max_rel_tc {
+                                            max_rel_tc = rel;
+                                        }
+                                        saw_block = true;
+                                    }
+                                }
+                            }
+                            if gend <= gp {
+                                break;
+                            }
+                            gp = gend;
+                        }
+                    }
+                    if cend <= cp {
+                        break;
+                    }
+                    cp = cend;
+                }
+                if saw_block {
+                    let end_tc = (cluster_tc as i64).saturating_add(max_rel_tc).max(0) as f64;
+                    let end_sec = (end_tc * timescale_ns / 1e9) + 0.02;
+                    if end_sec > max_end_sec {
+                        max_end_sec = end_sec;
+                    }
+                }
+                if end <= pos {
+                    break;
+                }
+                pos = end;
+            }
+            _ => {
+                if let Some(s) = sz_opt {
+                    let next = p2.saturating_add(s);
+                    if next > pos && next <= len {
+                        pos = next;
+                        continue;
+                    }
+                }
+                pos = p2.max(pos + 1);
+            }
+        }
+    }
+
+    if !saw_ebml {
+        return None;
+    }
+    let dur = info_duration_sec.max(max_end_sec);
+    Some((max_end_sec, dur))
 }

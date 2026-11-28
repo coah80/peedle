@@ -16,9 +16,13 @@ use peedle_url::Url;
 use crate::internal_pages::{
     render_history_html_themed, render_internal_page_themed, render_view_source_html,
 };
-use crate::youtube::{
-    build_youtube_html, parse_timedtext_xml, CaptionCue, MediaQualityOption,
-};
+
+#[derive(Clone, Debug)]
+pub struct CaptionCue {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchEngine {
@@ -64,7 +68,7 @@ impl SearchEngine {
 
     pub fn form_action(self) -> &'static str {
         match self {
-            SearchEngine::DuckDuckGo => "https://html.duckduckgo.com/html/",
+            SearchEngine::DuckDuckGo => "https://duckduckgo.com/",
             SearchEngine::Google => "https://www.google.com/search",
             SearchEngine::Brave => "https://search.brave.com/search",
             SearchEngine::Bing => "https://www.bing.com/search",
@@ -81,7 +85,7 @@ impl SearchEngine {
             peedle_url::percent::EncodeSet::FormUrlEncoded,
         );
         match self {
-            SearchEngine::DuckDuckGo => format!("https://html.duckduckgo.com/html/?q={}", encoded),
+            SearchEngine::DuckDuckGo => format!("https://duckduckgo.com/?q={}", encoded),
             SearchEngine::Google => format!("https://www.google.com/search?q={}", encoded),
             SearchEngine::Brave => format!("https://search.brave.com/search?q={}", encoded),
             SearchEngine::Bing => format!("https://www.bing.com/search?q={}", encoded),
@@ -177,87 +181,6 @@ pub fn fetch_navigation_background(
     }
 
     let start = Instant::now();
-    if let Ok(parsed_target) = Url::parse(&target) {
-        if let Some(yt_html) = build_youtube_html(client, &parsed_target, dark_mode) {
-            let final_url = parsed_target.href();
-            let base_url = Some(parsed_target.clone());
-            let doc = parse_html(&yt_html);
-            let mut img_urls: Vec<(String, String)> = Vec::new();
-            let mut seen_imgs: HashSet<String> = HashSet::new();
-            for nid in doc.descendants(doc.root) {
-                let Some(el) = doc.element(nid) else {
-                    continue;
-                };
-                if !el.is_html() {
-                    continue;
-                }
-                if el.tag_is("img") {
-                    if let Some(raw_src) = extract_img_source(&doc, nid, el) {
-                        if seen_imgs.insert(raw_src.clone()) {
-                            if let Some(resolved) = resolve_url_against(&base_url, &raw_src) {
-                                img_urls.push((raw_src, resolved));
-                            }
-                        }
-                    }
-                } else if el.tag_is("video") {
-                    if let Some(poster) = el.get_attr("poster").filter(|s| !s.trim().is_empty()) {
-                        if seen_imgs.insert(poster.to_string()) {
-                            if let Some(resolved) = resolve_url_against(&base_url, poster) {
-                                img_urls.push((poster.to_string(), resolved));
-                            }
-                        }
-                    }
-                }
-            }
-            let img_queue = Mutex::new(VecDeque::from(img_urls.into_iter().take(48).collect::<Vec<_>>()));
-            let decoded_out = Mutex::new(Vec::new());
-            let fav_out: Mutex<Option<DecodedImage>> = Mutex::new(None);
-            std::thread::scope(|s| {
-                for _ in 0..6 {
-                    s.spawn(|| loop {
-                        let item = img_queue.lock().unwrap().pop_front();
-                        let Some((raw_src, resolved)) = item else {
-                            break;
-                        };
-                        if let Ok(r) = client.get_cached(&resolved) {
-                            if r.status < 400 {
-                                if let Ok(dec) = DecodedImage::decode(&r.body) {
-                                    decoded_out.lock().unwrap().push((raw_src, dec));
-                                }
-                            }
-                        }
-                    });
-                }
-                s.spawn(|| {
-                    if let Ok(r) = client.get_cached("https://www.youtube.com/favicon.ico") {
-                        if r.status < 400 {
-                            if let Ok(dec) = DecodedImage::decode(&r.body) {
-                                *fav_out.lock().unwrap() = Some(dec);
-                            }
-                        }
-                    }
-                });
-            });
-            let elapsed = start.elapsed().as_millis() as u64;
-            return PreparedNavigation::Html {
-                final_url: final_url.clone(),
-                base_url,
-                html: yt_html.clone(),
-                raw_source: yt_html,
-                fragment: parsed_target.fragment.clone().filter(|f| !f.is_empty()),
-                network_log: vec![NetworkEntry {
-                    method: "GET".to_string(),
-                    url: final_url,
-                    status: 200,
-                    content_type: "text/html; charset=utf-8".to_string(),
-                    bytes: 0,
-                    duration_ms: elapsed,
-                }],
-                predecoded_images: decoded_out.into_inner().unwrap(),
-                favicon: fav_out.into_inner().unwrap(),
-            };
-        }
-    }
     let resp = match client.get(&target) {
         Ok(r) => r,
         Err(e) => {
@@ -485,11 +408,11 @@ pub struct Page {
     pub selection_start: Option<(f32, f32)>,
     pub selection_end: Option<(f32, f32)>,
     pub media_players: HashMap<NodeId, MediaPlayer>,
-    pub media_qualities: HashMap<NodeId, (usize, Vec<MediaQualityOption>)>,
     pub media_captions: HashMap<NodeId, (bool, Vec<CaptionCue>)>,
     pub fullscreen_video: Option<NodeId>,
     pub tab_muted: bool,
     pub dom_scan_dirty: bool,
+    pub notified_img_loads: HashMap<NodeId, String>,
 }
 
 impl Page {
@@ -547,11 +470,11 @@ impl Page {
             selection_start: None,
             selection_end: None,
             media_players: HashMap::new(),
-            media_qualities: HashMap::new(),
             media_captions: HashMap::new(),
             fullscreen_video: None,
             tab_muted: false,
             dom_scan_dirty: true,
+            notified_img_loads: HashMap::new(),
         };
         let _ = page.navigate("peedle://newtab");
         page
@@ -782,28 +705,6 @@ impl Page {
         }
 
         let start = Instant::now();
-        if let Ok(parsed_target) = Url::parse(target) {
-            if let Some(yt_html) = build_youtube_html(&self.client, &parsed_target, self.dark_mode) {
-                let elapsed = start.elapsed().as_millis() as u64;
-                let final_url = parsed_target.href();
-                self.network_log.push(NetworkEntry {
-                    method: "GET".to_string(),
-                    url: final_url.clone(),
-                    status: 200,
-                    content_type: "text/html; charset=utf-8".to_string(),
-                    bytes: yt_html.len(),
-                    duration_ms: elapsed,
-                });
-                self.url = final_url.clone();
-                self.base_url = Some(parsed_target);
-                self.source_html = yt_html.clone();
-                self.load_html_string(&yt_html, &final_url);
-                if push_history {
-                    self.push_history_entry();
-                }
-                return Ok(());
-            }
-        }
         let resp = match self.client.get(target) {
             Ok(r) => r,
             Err(e) => {
@@ -905,8 +806,8 @@ impl Page {
 
     pub fn load_html_string(&mut self, html: &str, url: &str) {
         self.dom_scan_dirty = true;
+        self.notified_img_loads.clear();
         self.media_players.clear();
-        self.media_qualities.clear();
         self.media_captions.clear();
         self.fullscreen_video = None;
         self.url = url.to_string();
@@ -985,15 +886,22 @@ impl Page {
             return false;
         }
         self.sync_console_from_js();
-        let dirty = {
-            let st = self.js_env.dom.borrow();
-            st.dirty_style || st.dirty_layout || !st.doc.mutations.is_empty()
+        let (needs_full, needs_paint) = {
+            let mut st = self.js_env.dom.borrow_mut();
+            let full = st.dirty_layout || !st.doc.mutations.is_empty();
+            let paint = st.dirty_style || st.paint_dirty;
+            st.paint_dirty = false;
+            (full, paint)
         };
-        if dirty {
+        let dirty = needs_full || needs_paint;
+        if needs_full {
             self.dom_scan_dirty = true;
             self.fetch_missing_images();
             self.recompute_if_needed();
+        } else if needs_paint {
+            self.js_env.dom.borrow_mut().ensure_styles();
         }
+        self.sync_media_elements();
         self.check_pending_navigation();
         dirty || !self.js_env.dom.borrow().canvases.is_empty()
     }
@@ -1146,17 +1054,19 @@ impl Page {
             self.network_log.push(entry);
             self.network_log.extend(extra_logs);
             if let Some(sheet) = parsed {
-                sheets.insert(nid, sheet);
+                sheets.insert(nid, std::rc::Rc::new(sheet));
             }
         }
 
         let mut st = self.js_env.dom.borrow_mut();
         st.external_stylesheets = sheets;
+        st.stylesheets_dirty = true;
         st.dirty_style = true;
     }
 
-    fn fetch_missing_images(&mut self) {
+    pub fn fetch_missing_images(&mut self) {
         let mut promoted_srcs: Vec<(NodeId, String)> = Vec::new();
+        let mut img_nodes: Vec<(NodeId, String)> = Vec::new();
         let img_srcs: Vec<(String, Option<String>)> = {
             let st = self.js_env.dom.borrow();
             let mut out = Vec::new();
@@ -1166,8 +1076,17 @@ impl Page {
                     out.push((raw, resolved));
                 }
             };
-            for nid in st.doc.descendants(st.doc.root) {
+            let mut stack = vec![st.doc.root];
+            while let Some(nid) = stack.pop() {
+                let mut cur = st.doc.node(nid).last_child;
+                while let Some(c) = cur {
+                    stack.push(c);
+                    cur = st.doc.node(c).prev_sibling;
+                }
                 if let Some(el) = st.doc.element(nid) {
+                    if let Some(sr) = el.shadow_root {
+                        stack.push(sr);
+                    }
                     if el.is_html() && el.tag_is("img") {
                         let direct_src = el.get_attr("src").filter(|s| !s.trim().is_empty());
                         let chosen = if let Some(s) = direct_src {
@@ -1179,6 +1098,7 @@ impl Page {
                             None
                         };
                         if let Some(src) = chosen {
+                            img_nodes.push((nid, src.clone()));
                             if !self.images.contains(&src) {
                                 push_src(src.clone(), self.resolve_subresource_url(&src));
                             } else if !st.image_sizes.contains_key(&src) {
@@ -1321,6 +1241,27 @@ impl Page {
             }
             st.dirty_layout = true;
         }
+        if self.scripts_enabled && !img_nodes.is_empty() {
+            let mut to_notify: Vec<(NodeId, &'static str)> = Vec::new();
+            for (nid, src) in img_nodes {
+                if self.notified_img_loads.get(&nid).map(|s| s.as_str()) == Some(src.as_str()) {
+                    continue;
+                }
+                if self.images.contains(&src) {
+                    self.notified_img_loads.insert(nid, src);
+                    to_notify.push((nid, "load"));
+                } else if self.failed_images.contains(&src) {
+                    self.notified_img_loads.insert(nid, src);
+                    to_notify.push((nid, "error"));
+                }
+            }
+            if !to_notify.is_empty() {
+                for (nid, ev) in to_notify {
+                    self.js_env.dispatch_simple_event(nid, ev);
+                }
+                self.js_env.tick_event_loop(32);
+            }
+        }
     }
 
     pub fn resize(&mut self, w: f32, h: f32) {
@@ -1461,12 +1402,20 @@ impl Page {
             self.sync_media_elements();
             self.dom_scan_dirty = false;
         } else {
-            let needs_recompute = {
+            let (needs_recompute, has_new_mse) = {
                 let st = self.js_env.dom.borrow();
-                st.dirty_style || st.dirty_layout || st.dark_mode != self.dark_mode
+                (
+                    st.dirty_style || st.dirty_layout || st.dark_mode != self.dark_mode,
+                    st.mse_streams
+                        .keys()
+                        .any(|nid| !self.media_players.contains_key(nid)),
+                )
             };
             if needs_recompute {
                 self.recompute_if_needed();
+            }
+            if has_new_mse {
+                self.sync_media_elements();
             }
         }
         let media_map = self.build_media_overlay_map();
@@ -1505,14 +1454,16 @@ impl Page {
     }
 
     pub fn sync_media_elements(&mut self) {
+        enum MediaSourceSpec {
+            Url(String),
+            Mse(peedle_media::SharedMseStream),
+        }
         struct MediaSpec {
             nid: NodeId,
-            src: String,
-            audio_src: Option<String>,
+            source: MediaSourceSpec,
             autoplay: bool,
             muted: bool,
-            qualities: Vec<MediaQualityOption>,
-            captions_url: Option<String>,
+            track_url: Option<String>,
         }
         let specs: Vec<MediaSpec> = {
             let st = self.js_env.dom.borrow();
@@ -1528,79 +1479,65 @@ impl Page {
                     continue;
                 }
                 let mut raw_src = el.get_attr("src").unwrap_or("").trim().to_string();
-                if raw_src.is_empty() {
-                    for c in st.doc.children(nid) {
-                        if let Some(ce) = st.doc.element(c) {
-                            if ce.is_html() && ce.tag_is("source") {
-                                if let Some(s) = ce.get_attr("src").filter(|x| !x.trim().is_empty()) {
-                                    raw_src = s.trim().to_string();
-                                    break;
-                                }
+                let mut track_url = None;
+                for c in st.doc.children(nid) {
+                    if let Some(ce) = st.doc.element(c) {
+                        if ce.is_html() && ce.tag_is("source") && raw_src.is_empty() {
+                            if let Some(s) = ce.get_attr("src").filter(|x| !x.trim().is_empty()) {
+                                raw_src = s.trim().to_string();
+                            }
+                        } else if ce.is_html() && ce.tag_is("track") && track_url.is_none() {
+                            if let Some(s) = ce.get_attr("src").filter(|x| !x.trim().is_empty()) {
+                                track_url = self.resolve_subresource_url(s.trim());
                             }
                         }
                     }
                 }
-                if raw_src.is_empty() {
+                let autoplay = el.has_attr("autoplay");
+                let muted = el.has_attr("muted") || self.tab_muted;
+                if let Some(mse_stream) = st.mse_streams.get(&nid) {
+                    let stream_playing = mse_stream.lock().ok().map_or(false, |m| m.playing);
+                    out.push(MediaSpec {
+                        nid,
+                        source: MediaSourceSpec::Mse(std::sync::Arc::clone(mse_stream)),
+                        autoplay: autoplay || stream_playing,
+                        muted,
+                        track_url,
+                    });
+                    continue;
+                }
+                if raw_src.is_empty() || raw_src.starts_with("blob:") {
                     continue;
                 }
                 let Some(resolved) = self.resolve_subresource_url(&raw_src) else {
                     continue;
                 };
-                let audio_src = el
-                    .get_attr("data-peedle-audio-src")
-                    .and_then(|s| self.resolve_subresource_url(s));
-                let autoplay = el.has_attr("autoplay");
-                let muted = el.has_attr("muted") || self.tab_muted;
-                let mut qualities = Vec::new();
-                if let Some(qjson) = el.get_attr("data-peedle-qualities") {
-                    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(qjson) {
-                        for item in arr {
-                            if let (Some(label), Some(v)) =
-                                (item["label"].as_str(), item["video"].as_str())
-                            {
-                                qualities.push(MediaQualityOption {
-                                    label: label.to_string(),
-                                    video_url: v.to_string(),
-                                    audio_url: item["audio"].as_str().map(|s| s.to_string()),
-                                });
-                            }
-                        }
-                    }
-                }
-                let captions_url = el
-                    .get_attr("data-peedle-captions")
-                    .and_then(|s| self.resolve_subresource_url(s));
                 out.push(MediaSpec {
                     nid,
-                    src: resolved,
-                    audio_src,
+                    source: MediaSourceSpec::Url(resolved),
                     autoplay,
                     muted,
-                    qualities,
-                    captions_url,
+                    track_url,
                 });
             }
             out
         };
 
         for spec in specs {
-            let player = MediaPlayer::open(
-                self.client.clone(),
-                spec.src,
-                spec.audio_src,
-                spec.autoplay,
-            );
+            let player = match spec.source {
+                MediaSourceSpec::Mse(stream) => MediaPlayer::open_mse(stream, spec.autoplay),
+                MediaSourceSpec::Url(url) => {
+                    MediaPlayer::open(self.client.clone(), url, None, spec.autoplay)
+                }
+            };
             if spec.muted {
                 player.set_muted(true);
             }
             self.media_players.insert(spec.nid, player);
-            if !spec.qualities.is_empty() {
-                self.media_qualities.insert(spec.nid, (0, spec.qualities));
-            }
-            if let Some(cap_url) = spec.captions_url {
+            if let Some(cap_url) = spec.track_url {
                 if let Ok(resp) = self.client.get_cached(&cap_url) {
                     if resp.status < 400 {
-                        let cues = parse_timedtext_xml(&resp.text());
+                        let cues = parse_webvtt(&resp.text());
                         if !cues.is_empty() {
                             self.media_captions.insert(spec.nid, (false, cues));
                         }
@@ -1624,14 +1561,11 @@ impl Page {
                         .get_attr("poster")
                         .filter(|s| !s.trim().is_empty())
                         .map(|s| s.to_string());
-                    let c = el.has_attr("controls") || el.has_attr("data-peedle-controls");
+                    let c = el.has_attr("controls");
                     (p, c)
                 })
                 .unwrap_or((None, true));
-            let quality_label = self
-                .media_qualities
-                .get(&nid)
-                .and_then(|(idx, list)| list.get(*idx).map(|q| q.label.clone()));
+            let quality_label: Option<String> = None;
             let (captions_enabled, has_captions, caption) = self
                 .media_captions
                 .get(&nid)
@@ -1859,16 +1793,6 @@ pre{{background:{surface};padding:14px 16px;border-radius:8px;overflow:auto;font
                     self.fullscreen_video = None;
                 } else {
                     self.fullscreen_video = Some(nid);
-                }
-                return true;
-            }
-            if lx >= w - 96.0 && lx <= w - 46.0 {
-                if let Some((idx, list)) = self.media_qualities.get_mut(&nid) {
-                    if list.len() > 1 {
-                        *idx = (*idx + 1) % list.len();
-                        let opt = list[*idx].clone();
-                        player.switch_sources(opt.video_url, opt.audio_url);
-                    }
                 }
                 return true;
             }
@@ -2192,8 +2116,9 @@ pre{{background:{surface};padding:14px 16px;border-radius:8px;overflow:auto;font
             if let Some(cur) = hit {
                 let _ = self.js_env.dispatch_dom_event(Some(cur), "mouseover", true, true);
                 self.sync_console_from_js();
-                let st = self.js_env.dom.borrow();
-                js_dirty = st.dirty_style || st.dirty_layout;
+                let mut st = self.js_env.dom.borrow_mut();
+                js_dirty = st.dirty_style || st.dirty_layout || st.paint_dirty;
+                st.paint_dirty = false;
             }
         }
         style_affected || js_dirty
@@ -2391,10 +2316,9 @@ pre{{background:{surface};padding:14px 16px;border-radius:8px;overflow:auto;font
 
         let media_hit_rect = {
             let st = self.js_env.dom.borrow();
-            let is_media = st
-                .doc
-                .element(nid)
-                .map_or(false, |e| e.is_html() && (e.tag_is("video") || e.tag_is("audio")));
+            let is_media = st.doc.element(nid).map_or(false, |e| {
+                e.is_html() && (e.tag_is("video") || e.tag_is("audio")) && e.has_attr("controls")
+            });
             if is_media {
                 st.layout.bounding_rect(nid)
             } else {
@@ -3163,4 +3087,55 @@ fn expand_rule_list(
         }
     }
     out
+}
+
+fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
+    let s = raw.trim().replace(',', ".");
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.len() {
+        2 => {
+            let m = parts[0].parse::<f64>().ok()?;
+            let sec = parts[1].parse::<f64>().ok()?;
+            Some(m * 60.0 + sec)
+        }
+        3 => {
+            let h = parts[0].parse::<f64>().ok()?;
+            let m = parts[1].parse::<f64>().ok()?;
+            let sec = parts[2].parse::<f64>().ok()?;
+            Some(h * 3600.0 + m * 60.0 + sec)
+        }
+        _ => None,
+    }
+}
+
+fn parse_webvtt(vtt: &str) -> Vec<CaptionCue> {
+    let mut cues = Vec::new();
+    let lines: Vec<&str> = vtt.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if let Some((a, b)) = line.split_once("-->") {
+            let start = parse_vtt_timestamp(a);
+            let end = parse_vtt_timestamp(b.split_whitespace().next().unwrap_or(""));
+            i += 1;
+            let mut body = Vec::new();
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                body.push(lines[i].trim());
+                i += 1;
+            }
+            if let (Some(start_sec), Some(end_sec)) = (start, end) {
+                let text = body.join(" ");
+                if !text.is_empty() {
+                    cues.push(CaptionCue {
+                        start_sec,
+                        end_sec,
+                        text,
+                    });
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    cues
 }

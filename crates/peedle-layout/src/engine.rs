@@ -467,16 +467,29 @@ impl LayoutEngine {
             return None;
         }
         let ctx = self.calc_ctx(style, cb_height.max(0.0));
-        let h = style.height.resolve(&ctx)?;
-        if style.box_sizing == BoxSizing::BorderBox {
-            let pv = style.padding_top.resolve_or(&ctx, 0.0)
-                + style.padding_bottom.resolve_or(&ctx, 0.0)
-                + style.border_top_width
-                + style.border_bottom_width;
-            Some((h - pv).max(0.0))
-        } else {
-            Some(h.max(0.0))
+        if let Some(h) = style.height.resolve(&ctx) {
+            return if style.box_sizing == BoxSizing::BorderBox {
+                let pv = style.padding_top.resolve_or(&ctx, 0.0)
+                    + style.padding_bottom.resolve_or(&ctx, 0.0)
+                    + style.border_top_width
+                    + style.border_bottom_width;
+                Some((h - pv).max(0.0))
+            } else {
+                Some(h.max(0.0))
+            };
         }
+        if matches!(style.position, Position::Absolute | Position::Fixed) && cb_height >= 0.0 {
+            if let (Some(t), Some(bt)) = (style.top.resolve(&ctx), style.bottom.resolve(&ctx)) {
+                let mt = style.margin_top.resolve_or(&ctx, 0.0);
+                let mb = style.margin_bottom.resolve_or(&ctx, 0.0);
+                let pv = style.padding_top.resolve_or(&ctx, 0.0)
+                    + style.padding_bottom.resolve_or(&ctx, 0.0)
+                    + style.border_top_width
+                    + style.border_bottom_width;
+                return Some((cb_height - t - bt - mt - mb - pv).max(0.0));
+            }
+        }
+        None
     }
 
     pub fn layout_box(
@@ -633,7 +646,14 @@ impl LayoutEngine {
                 };
                 let definite_h = explicit_h.or(aspect_h);
                 let is_root = self.tree.root == Some(id);
-                let child_cb_h = definite_h.unwrap_or(if is_root { cb_height } else { -1.0 });
+                let child_cb_h = definite_h.unwrap_or(
+                    if is_root || style.display == Display::Inline || kind == BoxKind::AnonymousBlock
+                    {
+                        cb_height
+                    } else {
+                        -1.0
+                    },
+                );
                 let establishes_bfc = style.overflow_x != peedle_css::Overflow::Visible
                     || style.overflow_y != peedle_css::Overflow::Visible
                     || style.display == Display::FlowRoot
@@ -1701,18 +1721,39 @@ impl LayoutEngine {
             match kind {
                 BoxKind::Text(ref t) => {
                     let s = apply_text_transform(t, style.text_transform);
-                    let trimmed = s.trim();
-                    let sample = if trimmed.is_empty() && !t.is_empty() {
-                        " "
-                    } else {
-                        trimmed
-                    };
-                    self.measurer.measure_str(
-                        sample,
+                    let mut collapsed = String::with_capacity(s.len());
+                    let mut prev_ws = false;
+                    for ch in s.chars() {
+                        if ch.is_whitespace() {
+                            if !prev_ws {
+                                collapsed.push(' ');
+                                prev_ws = true;
+                            }
+                        } else {
+                            collapsed.push(ch);
+                            prev_ws = false;
+                        }
+                    }
+                    let italic = matches!(
+                        style.font_style,
+                        peedle_css::FontStyle::Italic | peedle_css::FontStyle::Oblique
+                    );
+                    let base = self.measurer.measure_str_styled(
+                        &collapsed,
                         &style.font_family,
                         style.font_size,
                         style.font_weight,
-                    )
+                        italic,
+                    );
+                    let char_cnt = collapsed.chars().count();
+                    let ls = if char_cnt > 1 {
+                        style.letter_spacing * ((char_cnt - 1) as f32)
+                    } else {
+                        0.0
+                    };
+                    let spaces = collapsed.bytes().filter(|&b| b == b' ').count() as f32;
+                    let ws = style.word_spacing * spaces;
+                    (base + ls + ws).max(0.0).ceil()
                 }
                 BoxKind::Replaced(ref rep) => {
                     if matches!(style.width, LengthPercentageAuto::Percent(_)) {
@@ -2195,7 +2236,11 @@ fn detect_replaced(
             } else {
                 let attr_w = el.get_attr("width").and_then(|s| s.parse::<f32>().ok());
                 let attr_h = el.get_attr("height").and_then(|s| s.parse::<f32>().ok());
-                (attr_w.unwrap_or(24.0), attr_h.unwrap_or(24.0))
+                if url.is_empty() {
+                    (attr_w.unwrap_or(0.0), attr_h.unwrap_or(0.0))
+                } else {
+                    (attr_w.unwrap_or(24.0), attr_h.unwrap_or(24.0))
+                }
             };
             Some(ReplacedKind::Image {
                 url,
@@ -2242,7 +2287,7 @@ fn detect_replaced(
                 }
             }
             let poster = el.get_attr("poster").unwrap_or("").to_string();
-            let controls = el.has_attr("controls") || el.has_attr("data-peedle-controls");
+            let controls = el.has_attr("controls");
             let attr_w = el.get_attr("width").and_then(|s| s.parse::<f32>().ok());
             let attr_h = el.get_attr("height").and_then(|s| s.parse::<f32>().ok());
             let vid_key = format!("__video__:{}", node_id.0);

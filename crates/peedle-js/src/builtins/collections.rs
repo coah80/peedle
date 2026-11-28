@@ -943,7 +943,7 @@ fn weak_map_get(rt: &JsRuntime, oid: ObjectId, key: &WeakKey) -> Option<JsValue>
     match key {
         WeakKey::Obj(k) => {
             if let ObjectKind::WeakMap(ref entries) = rt.heap.get_obj(oid).kind {
-                entries.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone())
+                entries.get(k).cloned()
             } else {
                 None
             }
@@ -960,11 +960,7 @@ fn weak_map_set(rt: &mut JsRuntime, oid: ObjectId, key: WeakKey, val: JsValue) {
     match key {
         WeakKey::Obj(k) => {
             if let ObjectKind::WeakMap(ref mut entries) = rt.heap.get_obj_mut(oid).kind {
-                if let Some(pair) = entries.iter_mut().find(|(ek, _)| *ek == k) {
-                    pair.1 = val;
-                } else {
-                    entries.push((k, val));
-                }
+                entries.insert(k, val);
             }
         }
         WeakKey::Sym(sid) => {
@@ -982,10 +978,7 @@ fn weak_map_delete(rt: &mut JsRuntime, oid: ObjectId, key: &WeakKey) -> bool {
     match key {
         WeakKey::Obj(k) => {
             if let ObjectKind::WeakMap(ref mut entries) = rt.heap.get_obj_mut(oid).kind {
-                if let Some(pos) = entries.iter().position(|(ek, _)| ek == k) {
-                    entries.remove(pos);
-                    return true;
-                }
+                return entries.remove(k).is_some();
             }
             false
         }
@@ -1176,7 +1169,7 @@ fn init_weak_map(rt: &mut JsRuntime) {
             let obj_proto = rt.get_prototype_from_new_target(rt.intrinsics.weak_map_proto)?;
             let wm = rt.heap.alloc_object(JsObject::new(
                 Some(obj_proto),
-                ObjectKind::WeakMap(Vec::new()),
+                ObjectKind::WeakMap(std::collections::HashMap::new()),
             ));
             if let Some(iterable) = args.first() {
                 if !iterable.is_nullish() {
@@ -1266,9 +1259,7 @@ fn init_weak_set(rt: &mut JsRuntime) {
             match k {
                 WeakKey::Obj(kid) => {
                     if let ObjectKind::WeakSet(ref mut entries) = rt.heap.get_obj_mut(oid).kind {
-                        if !entries.contains(&kid) {
-                            entries.push(kid);
-                        }
+                        entries.insert(kid);
                     }
                 }
                 WeakKey::Sym(sid) => {
@@ -1300,12 +1291,7 @@ fn init_weak_set(rt: &mut JsRuntime) {
             let removed = match k {
                 WeakKey::Obj(kid) => {
                     if let ObjectKind::WeakSet(ref mut entries) = rt.heap.get_obj_mut(oid).kind {
-                        if let Some(pos) = entries.iter().position(|ek| *ek == kid) {
-                            entries.remove(pos);
-                            true
-                        } else {
-                            false
-                        }
+                        entries.remove(&kid)
                     } else {
                         false
                     }
@@ -1336,7 +1322,7 @@ fn init_weak_set(rt: &mut JsRuntime) {
             let obj_proto = rt.get_prototype_from_new_target(rt.intrinsics.weak_set_proto)?;
             let ws = rt.heap.alloc_object(JsObject::new(
                 Some(obj_proto),
-                ObjectKind::WeakSet(Vec::new()),
+                ObjectKind::WeakSet(std::collections::HashSet::new()),
             ));
             if let Some(iterable) = args.first() {
                 if !iterable.is_nullish() {

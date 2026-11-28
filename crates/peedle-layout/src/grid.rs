@@ -131,7 +131,14 @@ pub fn layout_grid_container(
         if c_span == 1 && col < num_cols {
             let needs_intrinsic = matches!(
                 col_tracks.get(col),
-                Some(GridTrackSize::MinContent | GridTrackSize::MaxContent | GridTrackSize::Auto)
+                Some(
+                    GridTrackSize::MinContent
+                        | GridTrackSize::MaxContent
+                        | GridTrackSize::Auto
+                        | GridTrackSize::MinMax(_, _)
+                        | GridTrackSize::FitContent(_)
+                        | GridTrackSize::FitContentPercent(_)
+                )
             );
             if needs_intrinsic {
                 let cs = engine.tree.get(cid).style.clone();
@@ -344,6 +351,7 @@ fn min_track_estimate(t: &GridTrackSize, available: f32) -> f32 {
         GridTrackSize::Percent(p) => available * p / 100.0,
         GridTrackSize::MinMax(min_t, _) => min_track_estimate(min_t, available),
         GridTrackSize::FitContent(v) => *v,
+        GridTrackSize::FitContentPercent(p) => available * (*p / 100.0),
         _ => 100.0,
     }
 }
@@ -399,7 +407,12 @@ fn resolve_track_sizes(
                 fr_weights[i] = w.max(0.0);
             }
             GridTrackSize::MinMax(min_t, max_t) => {
-                let min_v = fixed_track_size(min_t, available).unwrap_or(0.0);
+                let min_v = match min_t.as_ref() {
+                    GridTrackSize::MinContent | GridTrackSize::MaxContent | GridTrackSize::Auto => {
+                        col_intrinsic[i].min((available - used).max(0.0))
+                    }
+                    _ => fixed_track_size(min_t, available).unwrap_or(0.0),
+                };
                 sizes[i] = min_v;
                 used += min_v;
                 if let GridTrackSize::Fr(w) = **max_t {
@@ -408,12 +421,35 @@ fn resolve_track_sizes(
                     if max_v > min_v {
                         max_caps[i] = Some(max_v);
                     }
+                } else if matches!(
+                    max_t.as_ref(),
+                    GridTrackSize::MinContent | GridTrackSize::MaxContent | GridTrackSize::Auto
+                ) {
+                    let target = col_intrinsic[i].min(available);
+                    if target > min_v {
+                        max_caps[i] = Some(target);
+                    }
                 } else {
                     fr_weights[i] = 1.0;
                 }
             }
             GridTrackSize::FitContent(v) => {
-                sizes[i] = (*v).min(available);
+                let target = if col_intrinsic[i] > 0.0 {
+                    col_intrinsic[i].min(*v)
+                } else {
+                    *v
+                };
+                sizes[i] = target.min((available - used).max(0.0));
+                used += sizes[i];
+            }
+            GridTrackSize::FitContentPercent(p) => {
+                let cap = available * (*p / 100.0);
+                let target = if col_intrinsic[i] > 0.0 {
+                    col_intrinsic[i].min(cap)
+                } else {
+                    cap
+                };
+                sizes[i] = target.min((available - used).max(0.0));
                 used += sizes[i];
             }
             GridTrackSize::MinContent | GridTrackSize::MaxContent => {

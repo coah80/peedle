@@ -10,6 +10,7 @@ peedle-html.workspace = true
 peedle-css.workspace = true
 peedle-layout.workspace = true
 peedle-js.workspace = true
+peedle-media.workspace = true
 peedle-render.workspace = true
 sha1.workspace = true
 sha2.workspace = true

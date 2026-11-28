@@ -47,6 +47,34 @@ fn serialize_inline_map(entries: &[(String, String)]) -> String {
         .join(" ")
 }
 
+fn is_paint_only_css_prop(kebab: &str) -> bool {
+    matches!(
+        kebab,
+        "opacity"
+            | "color"
+            | "background-color"
+            | "transform"
+            | "transform-origin"
+            | "filter"
+            | "backdrop-filter"
+            | "box-shadow"
+            | "text-shadow"
+            | "visibility"
+            | "cursor"
+            | "pointer-events"
+            | "fill"
+            | "stroke"
+            | "outline-color"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "caret-color"
+            | "accent-color"
+    )
+}
+
 pub fn create_style_proxy(rt: &mut JsRuntime, dom: &SharedDom, nid: NodeId, proto: ObjectId) -> ObjectId {
     let target = rt.create_object_with_proto(Some(proto));
     rt.set_host_data(target, StyleDeclHandle(nid));
@@ -123,28 +151,39 @@ pub fn create_style_proxy(rt: &mut JsRuntime, dom: &SharedDom, nid: NodeId, prot
                 .transpose()?
                 .unwrap_or_default();
             let mut st = d_set.borrow_mut();
-            if prop == "cssText" {
-                st.doc.set_attribute(nid, "style", val_s);
-                st.mark_dirty();
-                return Ok(JsValue::Boolean(true));
-            }
-            let kebab = camel_to_kebab(&prop);
             let existing = st
                 .doc
                 .element(nid)
                 .and_then(|e| e.get_attr("style"))
                 .unwrap_or("")
                 .to_string();
+            if prop == "cssText" {
+                if val_s == existing {
+                    return Ok(JsValue::Boolean(true));
+                }
+                st.doc.set_attribute(nid, "style", val_s);
+                st.mark_node_style_dirty(nid);
+                return Ok(JsValue::Boolean(true));
+            }
+            let kebab = camel_to_kebab(&prop);
             let mut map = parse_inline_map(&existing);
             if val_s.trim().is_empty() {
                 map.retain(|(k, _)| k != &kebab);
             } else if let Some(pos) = map.iter().position(|(k, _)| k == &kebab) {
                 map[pos].1 = val_s;
             } else {
-                map.push((kebab, val_s));
+                map.push((kebab.clone(), val_s));
             }
-            st.doc.set_attribute(nid, "style", serialize_inline_map(&map));
-            st.mark_dirty();
+            let new_style = serialize_inline_map(&map);
+            if new_style == existing {
+                return Ok(JsValue::Boolean(true));
+            }
+            st.doc.set_attribute(nid, "style", new_style);
+            if is_paint_only_css_prop(&kebab) {
+                st.mark_node_paint_style_dirty(nid);
+            } else {
+                st.mark_node_style_dirty(nid);
+            }
             Ok(JsValue::Boolean(true))
         }),
     );
@@ -195,10 +234,18 @@ pub fn define_style_and_classlist_protos(
             } else if let Some(pos) = map.iter().position(|(k, _)| k == &kebab) {
                 map[pos].1 = val;
             } else {
-                map.push((kebab, val));
+                map.push((kebab.clone(), val));
             }
-            st.doc.set_attribute(nid, "style", serialize_inline_map(&map));
-            st.mark_dirty();
+            let new_style = serialize_inline_map(&map);
+            if new_style == existing {
+                return Ok(JsValue::Undefined);
+            }
+            st.doc.set_attribute(nid, "style", new_style);
+            if is_paint_only_css_prop(&kebab) {
+                st.mark_node_paint_style_dirty(nid);
+            } else {
+                st.mark_node_style_dirty(nid);
+            }
             Ok(JsValue::Undefined)
         }),
     );
@@ -259,9 +306,15 @@ pub fn define_style_and_classlist_protos(
             let mut old = String::new();
             if let Some(pos) = map.iter().position(|(k, _)| k == &kebab) {
                 old = map.remove(pos).1;
+            } else {
+                return Ok(JsValue::String(old));
             }
             st.doc.set_attribute(nid, "style", serialize_inline_map(&map));
-            st.mark_dirty();
+            if is_paint_only_css_prop(&kebab) {
+                st.mark_node_paint_style_dirty(nid);
+            } else {
+                st.mark_node_style_dirty(nid);
+            }
             Ok(JsValue::String(old))
         }),
     );
@@ -280,10 +333,13 @@ pub fn define_style_and_classlist_protos(
                 to_add.push(rt.to_string(a)?);
             }
             let mut st = d_add.borrow_mut();
-            let mut list: Vec<String> = st
+            let old_cls = st
                 .doc
                 .element(nid)
                 .and_then(|e| e.get_attr("class"))
+                .map(|s| s.to_string());
+            let mut list: Vec<String> = old_cls
+                .as_deref()
                 .map(|c| c.split_ascii_whitespace().map(|s| s.to_string()).collect())
                 .unwrap_or_default();
             for tok in to_add {
@@ -291,8 +347,9 @@ pub fn define_style_and_classlist_protos(
                     list.push(tok);
                 }
             }
-            st.doc.set_attribute(nid, "class", list.join(" "));
-            st.mark_dirty();
+            let new_cls = list.join(" ");
+            st.doc.set_attribute(nid, "class", new_cls.clone());
+            st.mark_attr_dirty(nid, "class", old_cls.as_deref(), Some(&new_cls));
             Ok(JsValue::Undefined)
         }),
     );
@@ -311,15 +368,19 @@ pub fn define_style_and_classlist_protos(
                 to_rem.push(rt.to_string(a)?);
             }
             let mut st = d_rem.borrow_mut();
-            let mut list: Vec<String> = st
+            let old_cls = st
                 .doc
                 .element(nid)
                 .and_then(|e| e.get_attr("class"))
+                .map(|s| s.to_string());
+            let mut list: Vec<String> = old_cls
+                .as_deref()
                 .map(|c| c.split_ascii_whitespace().map(|s| s.to_string()).collect())
                 .unwrap_or_default();
             list.retain(|x| !to_rem.iter().any(|r| r == x));
-            st.doc.set_attribute(nid, "class", list.join(" "));
-            st.mark_dirty();
+            let new_cls = list.join(" ");
+            st.doc.set_attribute(nid, "class", new_cls.clone());
+            st.mark_attr_dirty(nid, "class", old_cls.as_deref(), Some(&new_cls));
             Ok(JsValue::Undefined)
         }),
     );
@@ -361,10 +422,13 @@ pub fn define_style_and_classlist_protos(
                 }
             });
             let mut st = d_tog.borrow_mut();
-            let mut list: Vec<String> = st
+            let old_cls = st
                 .doc
                 .element(nid)
                 .and_then(|e| e.get_attr("class"))
+                .map(|s| s.to_string());
+            let mut list: Vec<String> = old_cls
+                .as_deref()
                 .map(|c| c.split_ascii_whitespace().map(|s| s.to_string()).collect())
                 .unwrap_or_default();
             let has = list.iter().any(|x| x == &tok);
@@ -374,8 +438,9 @@ pub fn define_style_and_classlist_protos(
             } else if !next_present && has {
                 list.retain(|x| x != &tok);
             }
-            st.doc.set_attribute(nid, "class", list.join(" "));
-            st.mark_dirty();
+            let new_cls = list.join(" ");
+            st.doc.set_attribute(nid, "class", new_cls.clone());
+            st.mark_attr_dirty(nid, "class", old_cls.as_deref(), Some(&new_cls));
             Ok(JsValue::Boolean(next_present))
         }),
     );
@@ -398,6 +463,222 @@ pub fn define_style_and_classlist_protos(
         }),
     );
     define_getter_setter(rt, class_list_proto, "length", Some(cl_len), None);
+
+    let d_item = dom.clone();
+    let cl_item = rt.create_native_function(
+        "item",
+        1,
+        Rc::new(move |rt, this, args| {
+            let Some(nid) = this
+                .as_object()
+                .and_then(|o| rt.get_host_data::<ClassListHandle>(o))
+                .map(|h| h.0)
+            else {
+                return Ok(JsValue::Null);
+            };
+            let idx = args.first().and_then(|v| rt.to_number(v).ok()).unwrap_or(0.0) as usize;
+            let val = d_item
+                .borrow()
+                .doc
+                .element(nid)
+                .and_then(|e| e.class_list().get(idx).map(|s| s.to_string()));
+            Ok(val.map(JsValue::String).unwrap_or(JsValue::Null))
+        }),
+    );
+    let _ = rt.set_property(class_list_proto, "item", JsValue::Object(cl_item));
+
+    let d_rep = dom.clone();
+    let cl_rep = rt.create_native_function(
+        "replace",
+        2,
+        Rc::new(move |rt, this, args| {
+            let Some(nid) = this
+                .as_object()
+                .and_then(|o| rt.get_host_data::<ClassListHandle>(o))
+                .map(|h| h.0)
+            else {
+                return Ok(JsValue::Boolean(false));
+            };
+            let old_tok = args.first().map(|v| rt.to_string(v)).transpose()?.unwrap_or_default();
+            let new_tok = args.get(1).map(|v| rt.to_string(v)).transpose()?.unwrap_or_default();
+            let mut st = d_rep.borrow_mut();
+            let old_cls = st
+                .doc
+                .element(nid)
+                .and_then(|e| e.get_attr("class"))
+                .map(|s| s.to_string());
+            let mut list: Vec<String> = old_cls
+                .as_deref()
+                .map(|c| c.split_ascii_whitespace().map(|s| s.to_string()).collect())
+                .unwrap_or_default();
+            if let Some(pos) = list.iter().position(|x| x == &old_tok) {
+                list[pos] = new_tok;
+                let new_cls = list.join(" ");
+                st.doc.set_attribute(nid, "class", new_cls.clone());
+                st.mark_attr_dirty(nid, "class", old_cls.as_deref(), Some(&new_cls));
+                return Ok(JsValue::Boolean(true));
+            }
+            Ok(JsValue::Boolean(false))
+        }),
+    );
+    let _ = rt.set_property(class_list_proto, "replace", JsValue::Object(cl_rep));
+
+    let d_str = dom.clone();
+    let cl_str = rt.create_native_function(
+        "toString",
+        0,
+        Rc::new(move |rt, this, _| {
+            let Some(nid) = this
+                .as_object()
+                .and_then(|o| rt.get_host_data::<ClassListHandle>(o))
+                .map(|h| h.0)
+            else {
+                return Ok(JsValue::String(String::new()));
+            };
+            let s = d_str
+                .borrow()
+                .doc
+                .element(nid)
+                .and_then(|e| e.get_attr("class"))
+                .unwrap_or("")
+                .to_string();
+            Ok(JsValue::String(s))
+        }),
+    );
+    let d_setv = dom.clone();
+    let cl_set_val = rt.create_native_function(
+        "set value",
+        1,
+        Rc::new(move |rt, this, args| {
+            let Some(nid) = this
+                .as_object()
+                .and_then(|o| rt.get_host_data::<ClassListHandle>(o))
+                .map(|h| h.0)
+            else {
+                return Ok(JsValue::Undefined);
+            };
+            let s = args.first().map(|v| rt.to_string(v)).transpose()?.unwrap_or_default();
+            let mut st = d_setv.borrow_mut();
+            let old_cls = st
+                .doc
+                .element(nid)
+                .and_then(|e| e.get_attr("class"))
+                .map(|v| v.to_string());
+            st.doc.set_attribute(nid, "class", s.clone());
+            st.mark_attr_dirty(nid, "class", old_cls.as_deref(), Some(&s));
+            Ok(JsValue::Undefined)
+        }),
+    );
+    let _ = rt.set_property(class_list_proto, "toString", JsValue::Object(cl_str));
+    define_getter_setter(rt, class_list_proto, "value", Some(cl_str), Some(cl_set_val));
+
+    let d_fe = dom.clone();
+    let cl_fe = rt.create_native_function(
+        "forEach",
+        1,
+        Rc::new(move |rt, this, args| {
+            let cb = args.first().cloned().unwrap_or(JsValue::Undefined);
+            if !rt.is_callable(&cb) {
+                return Ok(JsValue::Undefined);
+            }
+            let Some(nid) = this
+                .as_object()
+                .and_then(|o| rt.get_host_data::<ClassListHandle>(o))
+                .map(|h| h.0)
+            else {
+                return Ok(JsValue::Undefined);
+            };
+            let list: Vec<String> = d_fe
+                .borrow()
+                .doc
+                .element(nid)
+                .map(|e| e.class_list().into_iter().map(|s| s.to_string()).collect())
+                .unwrap_or_default();
+            let this_arg = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+            for (i, tok) in list.into_iter().enumerate() {
+                let _ = rt.call_function(
+                    cb.clone(),
+                    this_arg.clone(),
+                    &[JsValue::String(tok), JsValue::Number(i as f64), this.clone()],
+                );
+            }
+            Ok(JsValue::Undefined)
+        }),
+    );
+    let _ = rt.set_property(class_list_proto, "forEach", JsValue::Object(cl_fe));
+
+    let sym_iter = rt.symbols.iterator;
+    let d_vals = dom.clone();
+    let cl_values = rt.create_native_function(
+        "values",
+        0,
+        Rc::new(move |rt, this, _| {
+            let list: Vec<JsValue> = this
+                .as_object()
+                .and_then(|o| rt.get_host_data::<ClassListHandle>(o))
+                .map(|h| h.0)
+                .and_then(|nid| {
+                    d_vals
+                        .borrow()
+                        .doc
+                        .element(nid)
+                        .map(|e| e.class_list().into_iter().map(|s| JsValue::String(s.to_string())).collect())
+                })
+                .unwrap_or_default();
+            let arr = rt.create_array(list);
+            rt.get_iterator(&JsValue::Object(arr), false)
+        }),
+    );
+    let d_ents = dom.clone();
+    let cl_entries = rt.create_native_function(
+        "entries",
+        0,
+        Rc::new(move |rt, this, _| {
+            let list: Vec<String> = this
+                .as_object()
+                .and_then(|o| rt.get_host_data::<ClassListHandle>(o))
+                .map(|h| h.0)
+                .and_then(|nid| {
+                    d_ents
+                        .borrow()
+                        .doc
+                        .element(nid)
+                        .map(|e| e.class_list().into_iter().map(|s| s.to_string()).collect())
+                })
+                .unwrap_or_default();
+            let mut pairs = Vec::with_capacity(list.len());
+            for (i, s) in list.into_iter().enumerate() {
+                let pair = rt.create_array(vec![JsValue::Number(i as f64), JsValue::String(s)]);
+                pairs.push(JsValue::Object(pair));
+            }
+            let arr = rt.create_array(pairs);
+            rt.get_iterator(&JsValue::Object(arr), false)
+        }),
+    );
+    let d_keys = dom.clone();
+    let cl_keys = rt.create_native_function(
+        "keys",
+        0,
+        Rc::new(move |rt, this, _| {
+            let len = this
+                .as_object()
+                .and_then(|o| rt.get_host_data::<ClassListHandle>(o))
+                .map(|h| h.0)
+                .and_then(|nid| d_keys.borrow().doc.element(nid).map(|e| e.class_list().len()))
+                .unwrap_or(0);
+            let items: Vec<JsValue> = (0..len).map(|i| JsValue::Number(i as f64)).collect();
+            let arr = rt.create_array(items);
+            rt.get_iterator(&JsValue::Object(arr), false)
+        }),
+    );
+    let _ = rt.set_property(class_list_proto, "values", JsValue::Object(cl_values));
+    let _ = rt.set_property(class_list_proto, "entries", JsValue::Object(cl_entries));
+    let _ = rt.set_property(class_list_proto, "keys", JsValue::Object(cl_keys));
+    let _ = rt.define_property(
+        class_list_proto,
+        peedle_js::PropertyKey::Symbol(sym_iter),
+        peedle_js::PropertyDescriptor::data(JsValue::Object(cl_values), true, false, true),
+    );
 }
 
 fn extract_style_node(rt: &JsRuntime, oid: ObjectId) -> Option<NodeId> {

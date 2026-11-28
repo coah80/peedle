@@ -1471,6 +1471,7 @@ dependencies = [
  "peedle-html",
  "peedle-js",
  "peedle-layout",
+ "peedle-media",
  "peedle-net",
  "peedle-render",
  "peedle-url",

@@ -119,6 +119,72 @@ pub fn init(rt: &mut JsRuntime) {
     );
     set_global(rt, "decodeURIComponent", JsValue::Object(dec_comp));
 
+    let esc_fn = rt.create_native_function(
+        "escape",
+        1,
+        Rc::new(|rt, _, args| {
+            let s = rt.to_string(args.first().unwrap_or(&JsValue::Undefined))?;
+            let mut out = String::with_capacity(s.len());
+            for cu in s.encode_utf16() {
+                if cu < 128 {
+                    let b = cu as u8;
+                    if b.is_ascii_alphanumeric()
+                        || matches!(b, b'@' | b'*' | b'_' | b'+' | b'-' | b'.' | b'/')
+                    {
+                        out.push(b as char);
+                    } else {
+                        out.push_str(&format!("%{:02X}", cu));
+                    }
+                } else if cu < 256 {
+                    out.push_str(&format!("%{:02X}", cu));
+                } else {
+                    out.push_str(&format!("%u{:04X}", cu));
+                }
+            }
+            Ok(JsValue::String(out))
+        }),
+    );
+    set_global(rt, "escape", JsValue::Object(esc_fn));
+
+    let unesc_fn = rt.create_native_function(
+        "unescape",
+        1,
+        Rc::new(|rt, _, args| {
+            let s = rt.to_string(args.first().unwrap_or(&JsValue::Undefined))?;
+            let bytes = s.as_bytes();
+            let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    if i + 5 < bytes.len() && bytes[i + 1] == b'u' {
+                        if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6]) {
+                            if let Ok(v) = u16::from_str_radix(hex, 16) {
+                                units.push(v);
+                                i += 6;
+                                continue;
+                            }
+                        }
+                    }
+                    if i + 2 < bytes.len() {
+                        if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                            if let Ok(v) = u16::from_str_radix(hex, 16) {
+                                units.push(v);
+                                i += 3;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let ch = s[i..].chars().next().unwrap();
+                let mut buf = [0u16; 2];
+                units.extend_from_slice(ch.encode_utf16(&mut buf));
+                i += ch.len_utf8();
+            }
+            Ok(JsValue::String(String::from_utf16_lossy(&units)))
+        }),
+    );
+    set_global(rt, "unescape", JsValue::Object(unesc_fn));
+
     let btoa_fn = rt.create_native_function(
         "btoa",
         1,

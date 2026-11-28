@@ -10,6 +10,7 @@ use peedle_url::Url;
 use crate::audio_decode::{StreamingAudioDecoder, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
 use crate::audio_sink::AudioSink;
 use crate::mp4_demux::{parse_mp4_video_track, Mp4VideoTrack};
+use crate::mse::SharedMseStream;
 use crate::video_decode::{H264VideoDecoder, VideoFrame};
 
 #[derive(Clone, Debug)]
@@ -97,6 +98,40 @@ impl MediaPlayer {
         let sf = Arc::clone(&stop_flag);
         let worker = thread::spawn(move || {
             run_player_thread(client, video_url, audio_url, autoplay, sh, sf);
+        });
+        Self {
+            shared,
+            stop_flag,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn open_mse(stream: SharedMseStream, autoplay: bool) -> Self {
+        let mut snap = MediaSnapshot::default();
+        snap.playing = autoplay;
+        if let Ok(mut s) = stream.lock() {
+            s.has_active_player = true;
+            if autoplay {
+                s.playing = true;
+            }
+            snap.playing = s.playing;
+            snap.muted = s.muted;
+            snap.volume = s.volume;
+            snap.playback_rate = s.playback_rate;
+            if s.duration.is_finite() && s.duration > 0.0 {
+                snap.duration = s.duration;
+            }
+        }
+        let shared = Arc::new(Mutex::new(SharedState {
+            snapshot: snap,
+            current_frame: None,
+            cmds: VecDeque::new(),
+        }));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let sh = Arc::clone(&shared);
+        let sf = Arc::clone(&stop_flag);
+        let worker = thread::spawn(move || {
+            run_mse_player_thread(stream, sh, sf);
         });
         Self {
             shared,
@@ -212,16 +247,10 @@ fn parse_content_range_total(val: &str) -> Option<usize> {
     val[slash + 1..].trim().parse::<usize>().ok()
 }
 
-fn media_headers_for_url(url: &str, range: Option<String>) -> Vec<(String, String)> {
+fn media_headers_for_url(_url: &str, range: Option<String>) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     if let Some(r) = range {
         headers.push(("Range".to_string(), r));
-    }
-    if url.contains("googlevideo.com") && url.contains("c=ANDROID") {
-        headers.push((
-            "User-Agent".to_string(),
-            "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip".to_string(),
-        ));
     }
     headers
 }
@@ -709,6 +738,402 @@ fn run_player_thread(
                 playing = false;
                 st.snapshot.playing = false;
                 st.snapshot.ended = true;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(8));
+    }
+}
+
+fn run_mse_player_thread(
+    stream: SharedMseStream,
+    shared: Arc<Mutex<SharedState>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let mut video_dec = H264VideoDecoder::new();
+    let mut audio_sink = AudioSink::try_open(OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS);
+    let mut video_bytes: Vec<u8> = Vec::new();
+    let mut video_track: Option<Mp4VideoTrack> = None;
+    let mut audio_decoder: Option<StreamingAudioDecoder> = None;
+    let mut audio_bytes_len = 0usize;
+    let mut last_version = u64::MAX;
+
+    let mut playing = false;
+    let mut volume = 1.0f32;
+    let mut muted = false;
+    let mut rate = 1.0f32;
+    let mut cur_time = 0.0f64;
+    let mut duration_sec = 0.0f64;
+    let mut sample_idx = 0usize;
+    let mut frame_queue: VecDeque<Arc<VideoFrame>> = VecDeque::new();
+    let mut pcm_chunk: Vec<i16> = Vec::with_capacity(8192);
+    let mut pcm_backlog: VecDeque<i16> = VecDeque::with_capacity(16384);
+    let mut audio_eof = true;
+    let mut last_wall = Instant::now();
+    let mut audio_sent_samples: u64 = 0;
+    let mut audio_base_time: f64 = 0.0;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let mut pending_cmds = Vec::new();
+        if let Ok(mut st) = shared.lock() {
+            while let Some(c) = st.cmds.pop_front() {
+                pending_cmds.push(c);
+            }
+        }
+        let mut seek_target: Option<f64> = None;
+        for cmd in pending_cmds {
+            match cmd {
+                PlayerCmd::Stop => return,
+                PlayerCmd::Play => {
+                    playing = true;
+                    if let Ok(mut ms) = stream.lock() {
+                        ms.playing = true;
+                    }
+                    last_wall = Instant::now();
+                }
+                PlayerCmd::Pause => {
+                    playing = false;
+                    if let Ok(mut ms) = stream.lock() {
+                        ms.playing = false;
+                    }
+                    if let Some(ref mut sink) = audio_sink {
+                        sink.flush();
+                    }
+                    pcm_backlog.clear();
+                    audio_base_time = cur_time;
+                    audio_sent_samples = 0;
+                }
+                PlayerCmd::SetVolume(v) => {
+                    volume = v;
+                    if v > 0.0 {
+                        muted = false;
+                    }
+                    if let Ok(mut ms) = stream.lock() {
+                        ms.volume = volume;
+                        ms.muted = muted;
+                    }
+                }
+                PlayerCmd::SetMuted(m) => {
+                    muted = m;
+                    if let Ok(mut ms) = stream.lock() {
+                        ms.muted = m;
+                    }
+                }
+                PlayerCmd::SetRate(r) => {
+                    rate = r;
+                    if let Ok(mut ms) = stream.lock() {
+                        ms.playback_rate = r;
+                    }
+                }
+                PlayerCmd::Seek(t) => {
+                    seek_target = Some(t);
+                }
+                PlayerCmd::SwitchSources { .. } => {}
+            }
+        }
+
+        let mut new_audio_snapshot: Option<(Vec<u8>, String)> = None;
+        let mut new_video_snapshot: Option<Vec<u8>> = None;
+        let mut stream_ended = false;
+        let mut buffered_end = 0.0f64;
+
+        if let Ok(mut ms) = stream.lock() {
+            if ms.playing != playing {
+                playing = ms.playing;
+                if !playing {
+                    if let Some(ref mut sink) = audio_sink {
+                        sink.flush();
+                    }
+                    pcm_backlog.clear();
+                    audio_base_time = cur_time;
+                    audio_sent_samples = 0;
+                } else {
+                    last_wall = Instant::now();
+                }
+            }
+            volume = ms.volume;
+            muted = ms.muted;
+            rate = ms.playback_rate.clamp(0.25, 4.0);
+            if let Some(sr) = ms.seek_request.take() {
+                seek_target = Some(sr);
+            }
+            if ms.duration.is_finite() && ms.duration > duration_sec {
+                duration_sec = ms.duration;
+            }
+            stream_ended = ms.ended;
+            buffered_end = ms.buffered_end();
+            if ms.version != last_version {
+                last_version = ms.version;
+                if ms.video_bytes.len() > video_bytes.len() {
+                    new_video_snapshot = Some(ms.video_bytes.clone());
+                }
+            }
+            if ms.audio_bytes.len() > audio_bytes_len && (audio_decoder.is_none() || audio_eof) {
+                new_audio_snapshot = Some((ms.audio_bytes.clone(), ms.audio_mime.clone()));
+            }
+        }
+
+        if let Some(vbytes) = new_video_snapshot {
+            let parsed = parse_mp4_video_track(&vbytes);
+            video_bytes = vbytes;
+            if let Some(vt) = parsed {
+                if vt.duration_sec > duration_sec {
+                    duration_sec = vt.duration_sec;
+                }
+                if let Ok(mut st) = shared.lock() {
+                    st.snapshot.video_width = vt.width;
+                    st.snapshot.video_height = vt.height;
+                    st.snapshot.duration = duration_sec;
+                    st.snapshot.buffered_sec = buffered_end.max(vt.duration_sec);
+                    st.snapshot.loading = false;
+                }
+                if let Ok(mut ms) = stream.lock() {
+                    if vt.width > 0 {
+                        ms.video_width = vt.width;
+                    }
+                    if vt.height > 0 {
+                        ms.video_height = vt.height;
+                    }
+                    if !ms.duration.is_finite() || ms.duration < duration_sec {
+                        ms.duration = duration_sec;
+                    }
+                    if ms.ready_state < 4 && !vt.samples.is_empty() {
+                        ms.ready_state = 4;
+                    }
+                }
+                let had_frame = shared.lock().ok().map_or(false, |s| s.current_frame.is_some());
+                video_track = Some(vt);
+                if !had_frame {
+                    if let Some(ref vt) = video_track {
+                        while sample_idx < vt.samples.len() {
+                            let s = &vt.samples[sample_idx];
+                            sample_idx += 1;
+                            if let Some(frame) = video_dec.decode_mp4_sample(
+                                &video_bytes,
+                                s,
+                                vt.nal_len_size,
+                                &vt.sps_pps_annex_b,
+                            ) {
+                                let arc = Arc::new(frame);
+                                if let Ok(mut st) = shared.lock() {
+                                    st.snapshot.video_width = arc.width;
+                                    st.snapshot.video_height = arc.height;
+                                    st.snapshot.frame_seq += 1;
+                                    st.snapshot.loading = false;
+                                    st.current_frame = Some(Arc::clone(&arc));
+                                }
+                                if let Ok(mut ms) = stream.lock() {
+                                    ms.video_width = arc.width;
+                                    ms.video_height = arc.height;
+                                    ms.ready_state = 4;
+                                }
+                                frame_queue.push_back(arc);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((abytes, amime)) = new_audio_snapshot {
+            if audio_decoder.is_none() || audio_eof {
+                let ext = if amime.to_ascii_lowercase().contains("webm") {
+                    Some("webm")
+                } else {
+                    Some("mp4")
+                };
+                if let Ok(mut dec) = StreamingAudioDecoder::open(abytes.clone(), ext) {
+                    if dec.duration_sec() > duration_sec {
+                        duration_sec = dec.duration_sec();
+                    }
+                    if cur_time > 0.05 {
+                        dec.seek_to(cur_time);
+                    }
+                    audio_bytes_len = abytes.len();
+                    audio_decoder = Some(dec);
+                    audio_eof = false;
+                    audio_base_time = cur_time;
+                    audio_sent_samples = 0;
+                    if let Ok(mut st) = shared.lock() {
+                        st.snapshot.has_audio = true;
+                        st.snapshot.duration = duration_sec;
+                        st.snapshot.loading = false;
+                    }
+                }
+            }
+        }
+
+        if let Some(target) = seek_target {
+            cur_time = target.max(0.0);
+            if duration_sec > 0.0 {
+                cur_time = cur_time.min(duration_sec);
+            }
+            video_dec.reset();
+            frame_queue.clear();
+            pcm_backlog.clear();
+            if let Some(ref mut sink) = audio_sink {
+                sink.flush();
+            }
+            audio_base_time = cur_time;
+            audio_sent_samples = 0;
+            if let Some(ref mut ad) = audio_decoder {
+                ad.seek_to(cur_time);
+                audio_eof = false;
+            }
+            if let Some(ref vt) = video_track {
+                sample_idx = find_keyframe_index(vt, cur_time);
+                let mut preview: Option<Arc<VideoFrame>> = None;
+                while sample_idx < vt.samples.len() {
+                    let s = &vt.samples[sample_idx];
+                    sample_idx += 1;
+                    if let Some(frame) = video_dec.decode_mp4_sample(
+                        &video_bytes,
+                        s,
+                        vt.nal_len_size,
+                        &vt.sps_pps_annex_b,
+                    ) {
+                        let pts = frame.pts_sec;
+                        let arc = Arc::new(frame);
+                        preview = Some(Arc::clone(&arc));
+                        if pts >= cur_time - 0.04 {
+                            frame_queue.push_back(arc);
+                            break;
+                        }
+                    }
+                }
+                if let Some(arc) = preview {
+                    if let Ok(mut st) = shared.lock() {
+                        st.snapshot.frame_seq += 1;
+                        st.current_frame = Some(arc);
+                    }
+                }
+            }
+            if let Ok(mut ms) = stream.lock() {
+                ms.current_time = cur_time;
+            }
+            last_wall = Instant::now();
+        }
+
+        if !playing || (video_track.is_none() && audio_decoder.is_none()) {
+            thread::sleep(Duration::from_millis(12));
+            last_wall = Instant::now();
+            continue;
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(last_wall).as_secs_f64().min(0.1);
+        last_wall = now;
+        let max_playable = if buffered_end > 0.0 {
+            buffered_end
+        } else {
+            duration_sec
+        };
+        if max_playable > cur_time + 0.005 || stream_ended {
+            cur_time += dt * (rate as f64);
+        }
+
+        if let (Some(ref mut ad), Some(ref mut sink)) = (&mut audio_decoder, &mut audio_sink) {
+            if !audio_eof {
+                let target_samples = ((cur_time - audio_base_time + 0.12).max(0.0)
+                    * (OUTPUT_SAMPLE_RATE as f64)) as u64;
+                while audio_sent_samples < target_samples && !audio_eof {
+                    while pcm_backlog.len() < 4096 {
+                        pcm_chunk.clear();
+                        match ad.decode_next_packet_stereo_i16(volume, muted, &mut pcm_chunk) {
+                            Ok(true) => pcm_backlog.extend(pcm_chunk.iter().copied()),
+                            Ok(false) | Err(_) => {
+                                audio_eof = true;
+                                break;
+                            }
+                        }
+                    }
+                    if pcm_backlog.is_empty() {
+                        break;
+                    }
+                    let take = pcm_backlog.len().min(4096);
+                    let mut send_buf = Vec::with_capacity(take);
+                    for _ in 0..take {
+                        if let Some(s) = pcm_backlog.pop_front() {
+                            send_buf.push(s);
+                        }
+                    }
+                    let frames_sent = (send_buf.len() / 2) as u64;
+                    sink.write_pcm(&send_buf);
+                    audio_sent_samples += frames_sent;
+                }
+            }
+        }
+
+        if let Some(ref vt) = video_track {
+            let mut decoded_this_tick = 0usize;
+            while frame_queue.len() < 8 && sample_idx < vt.samples.len() && decoded_this_tick < 4 {
+                let s = &vt.samples[sample_idx];
+                sample_idx += 1;
+                decoded_this_tick += 1;
+                if let Some(frame) = video_dec.decode_mp4_sample(
+                    &video_bytes,
+                    s,
+                    vt.nal_len_size,
+                    &vt.sps_pps_annex_b,
+                ) {
+                    let arc = Arc::new(frame);
+                    let insert_pos = frame_queue
+                        .iter()
+                        .position(|f| f.pts_sec > arc.pts_sec)
+                        .unwrap_or(frame_queue.len());
+                    frame_queue.insert(insert_pos, arc);
+                }
+            }
+
+            let mut latest_due: Option<Arc<VideoFrame>> = None;
+            while let Some(front) = frame_queue.front() {
+                if front.pts_sec <= cur_time + 0.012 {
+                    latest_due = frame_queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some(arc) = latest_due {
+                if let Ok(mut st) = shared.lock() {
+                    st.snapshot.video_width = arc.width;
+                    st.snapshot.video_height = arc.height;
+                    st.snapshot.frame_seq += 1;
+                    st.current_frame = Some(arc);
+                }
+            }
+        }
+
+        let video_done = video_track
+            .as_ref()
+            .map_or(true, |vt| sample_idx >= vt.samples.len() && frame_queue.is_empty());
+        let finished = stream_ended
+            && duration_sec > 0.1
+            && cur_time >= duration_sec
+            && video_done
+            && audio_eof;
+
+        if let Ok(mut st) = shared.lock() {
+            st.snapshot.current_time = if duration_sec > 0.0 {
+                cur_time.min(duration_sec)
+            } else {
+                cur_time
+            };
+            st.snapshot.buffered_sec = buffered_end.max(st.snapshot.buffered_sec);
+            st.snapshot.playing = playing && !finished;
+            if finished {
+                playing = false;
+                st.snapshot.ended = true;
+            }
+        }
+        if let Ok(mut ms) = stream.lock() {
+            ms.current_time = if duration_sec > 0.0 {
+                cur_time.min(duration_sec)
+            } else {
+                cur_time
+            };
+            if finished {
+                ms.playing = false;
             }
         }
 

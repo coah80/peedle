@@ -6,8 +6,9 @@ pub mod tokenizer;
 pub mod values;
 
 pub use cascade::{
-    compute_styles, compute_styles_for_root, compute_styles_with_ua, compute_styles_with_ua_root,
-    restyle_subtrees, style_affects_layout, StyleMap,
+    compute_styles, compute_styles_for_root, compute_styles_indexed, compute_styles_with_ua,
+    compute_styles_with_ua_root, restyle_subtrees, restyle_subtrees_indexed, style_affects_layout,
+    AppendedSheetKeys, CompiledStyleIndex, StyleMap,
 };
 pub use parser::{
     is_supported_declaration, parse_inline_declarations, parse_media_query_list,

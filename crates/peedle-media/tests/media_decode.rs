@@ -147,3 +147,62 @@ fn decode_real_youtube_h264_and_aac() {
         assert!(got_frame, "MediaPlayer failed to decode DASH video+audio");
     }
 }
+
+#[test]
+fn decode_real_youtube_webm_opus() {
+    let client = HttpClient::new();
+    let body = "{\"context\":{\"client\":{\"clientName\":\"ANDROID\",\"clientVersion\":\"20.10.38\",\"androidSdkVersion\":34,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"jNQXAC9IVRw\",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+    let req = HttpRequest {
+        method: HttpMethod::Post,
+        url: Url::parse("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .expect("url"),
+        headers: vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            (
+                "User-Agent".to_string(),
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip".to_string(),
+            ),
+        ],
+        body: Some(body.as_bytes().to_vec()),
+        max_redirects: 5,
+    };
+    let resp = client.send(req).expect("innertube request");
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("innertube json");
+    let opus_url = v["streamingData"]["adaptiveFormats"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find(|f| {
+                f["mimeType"]
+                    .as_str()
+                    .map_or(false, |m| m.contains("audio/webm") && m.contains("opus"))
+                    && f["url"].is_string()
+            })
+        })
+        .and_then(|f| f["url"].as_str().map(|s| s.to_string()))
+        .expect("opus webm url");
+    let aresp = client.get(&opus_url).expect("download webm opus");
+    assert!(aresp.status < 400 && aresp.body.len() > 20_000);
+
+    let mut adec = StreamingAudioDecoder::open(aresp.body.clone(), Some("webm")).expect("open webm opus");
+    let mut pcm = Vec::new();
+    for _ in 0..40 {
+        if !adec
+            .decode_next_packet_stereo_i16(1.0, false, &mut pcm)
+            .expect("decode opus")
+        {
+            break;
+        }
+    }
+    assert!(pcm.len() > 10_000, "too few opus pcm samples: {}", pcm.len());
+    let energy: f64 = pcm.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum::<f64>() / (pcm.len() as f64);
+    let rms = energy.sqrt();
+    assert!(rms > 0.005, "silent opus audio rms={}", rms);
+
+    adec.seek_to(5.0);
+    let mut pcm2 = Vec::new();
+    let ok = adec
+        .decode_next_packet_stereo_i16(1.0, false, &mut pcm2)
+        .expect("decode opus after seek");
+    assert!(ok && !pcm2.is_empty());
+    assert!(adec.current_pts_sec() >= 4.5, "pts after seek was {}", adec.current_pts_sec());
+}

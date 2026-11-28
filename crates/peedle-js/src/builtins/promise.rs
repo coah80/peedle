@@ -135,6 +135,8 @@ pub fn init(rt: &mut JsRuntime) {
             } else {
                 let f1 = on_fin.clone();
                 let c1 = ctor.clone();
+                let f1_ref = on_fin.clone();
+                let c1_ref = ctor.clone();
                 let on_ful = rt.create_native_function(
                     "",
                     1,
@@ -144,16 +146,20 @@ pub fn init(rt: &mut JsRuntime) {
                         let p = promise_resolve_ctor(rt, c1.clone(), res)?;
                         let p_oid = rt.to_object(&p)?;
                         let p_then = rt.get_property(p_oid, "then")?;
+                        let val_ref = val.clone();
                         let ret_val = rt.create_native_function(
                             "",
                             0,
                             Rc::new(move |_, _, _| Ok(val.clone())),
                         );
+                        rt.add_gc_val_ref(ret_val, &val_ref);
                         rt.call_function(p_then, p, &[JsValue::Object(ret_val)])
                     }),
                 );
-                let f2 = on_fin;
-                let c2 = ctor;
+                rt.add_gc_val_ref(on_ful, &f1_ref);
+                rt.add_gc_val_ref(on_ful, &c1_ref);
+                let f2 = on_fin.clone();
+                let c2 = ctor.clone();
                 let on_rej = rt.create_native_function(
                     "",
                     1,
@@ -163,14 +169,18 @@ pub fn init(rt: &mut JsRuntime) {
                         let p = promise_resolve_ctor(rt, c2.clone(), res)?;
                         let p_oid = rt.to_object(&p)?;
                         let p_then = rt.get_property(p_oid, "then")?;
+                        let reason_ref = reason.clone();
                         let thrower = rt.create_native_function(
                             "",
                             0,
                             Rc::new(move |_, _, _| Err(JsError::thrown(reason.clone()))),
                         );
+                        rt.add_gc_val_ref(thrower, &reason_ref);
                         rt.call_function(p_then, p, &[JsValue::Object(thrower)])
                     }),
                 );
+                rt.add_gc_val_ref(on_rej, &on_fin);
+                rt.add_gc_val_ref(on_rej, &ctor);
                 (JsValue::Object(on_ful), JsValue::Object(on_rej))
             };
             let then_fn = rt.get_property(oid, "then")?;
@@ -329,11 +339,11 @@ pub fn init(rt: &mut JsRuntime) {
             let res = (|| -> Result<(), JsError> {
                 let resolve_fn = get_promise_resolve(rt, cid)?;
                 let iter = rt.get_iterator(args.first().unwrap_or(&JsValue::Undefined), false)?;
-                let results = Rc::new(RefCell::new(Vec::<JsValue>::new()));
+                let results_arr = rt.create_array(Vec::new());
                 let remaining = Rc::new(Cell::new(1usize));
                 let mut index = 0usize;
                 while let Some(item) = rt.iterator_step(&iter)? {
-                    results.borrow_mut().push(JsValue::Undefined);
+                    let _ = rt.set_property(results_arr, &index.to_string(), JsValue::Undefined);
                     let next_p = match rt.call_function(resolve_fn.clone(), this.clone(), &[item]) {
                         Ok(p) => p,
                         Err(e) => {
@@ -356,7 +366,6 @@ pub fn init(rt: &mut JsRuntime) {
                         }
                     };
                     let called = Rc::new(Cell::new(false));
-                    let res_ref = results.clone();
                     let rem_ref = remaining.clone();
                     let cap_resolve = cap.resolve.clone();
                     let cur_idx = index;
@@ -368,21 +377,21 @@ pub fn init(rt: &mut JsRuntime) {
                                 return Ok(JsValue::Undefined);
                             }
                             let v = a.first().cloned().unwrap_or(JsValue::Undefined);
-                            res_ref.borrow_mut()[cur_idx] = v;
+                            let _ = rt.set_property(results_arr, &cur_idx.to_string(), v);
                             let left = rem_ref.get() - 1;
                             rem_ref.set(left);
                             if left == 0 {
-                                let vals = res_ref.borrow().clone();
-                                let arr = rt.create_array(vals);
                                 rt.call_function(
                                     cap_resolve.clone(),
                                     JsValue::Undefined,
-                                    &[JsValue::Object(arr)],
+                                    &[JsValue::Object(results_arr)],
                                 )?;
                             }
                             Ok(JsValue::Undefined)
                         }),
                     );
+                    rt.add_gc_ref(on_ok, results_arr);
+                    rt.add_gc_val_ref(on_ok, &cap.resolve);
                     remaining.set(remaining.get() + 1);
                     if let Err(e) = rt.call_function(
                         then_fn,
@@ -397,9 +406,11 @@ pub fn init(rt: &mut JsRuntime) {
                 let left = remaining.get() - 1;
                 remaining.set(left);
                 if left == 0 {
-                    let vals = results.borrow().clone();
-                    let arr = rt.create_array(vals);
-                    rt.call_function(cap.resolve.clone(), JsValue::Undefined, &[JsValue::Object(arr)])?;
+                    rt.call_function(
+                        cap.resolve.clone(),
+                        JsValue::Undefined,
+                        &[JsValue::Object(results_arr)],
+                    )?;
                 }
                 Ok(())
             })();
@@ -971,5 +982,7 @@ fn make_resolving_functions(rt: &mut JsRuntime, promise: ObjectId) -> (ObjectId,
             Ok(JsValue::Undefined)
         }),
     );
+    rt.add_gc_ref(resolve_fn, promise);
+    rt.add_gc_ref(reject_fn, promise);
     (resolve_fn, reject_fn)
 }

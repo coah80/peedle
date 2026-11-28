@@ -164,6 +164,7 @@ pub struct JsRuntime {
     pub symbols: WellKnownSymbols,
     pub microtasks: std::collections::VecDeque<Microtask>,
     pub active_microtask_roots: Vec<ObjectId>,
+    pub unhandled_rejections: Vec<ObjectId>,
     pub console_lines: Vec<String>,
     pub active_frames: Vec<EnvId>,
     pub module_cache: HashMap<String, ObjectId>,
@@ -184,6 +185,7 @@ pub struct JsRuntime {
     pub native_new_target: Option<JsValue>,
     pub call_stack_callees: Vec<ObjectId>,
     pub template_cache: HashMap<(usize, u64), ObjectId>,
+    pub utf16_cache: Vec<(u64, String, Vec<u16>)>,
     pub host_root_tracers: Vec<Box<dyn Fn(&mut Vec<ObjectId>)>>,
     pub async_waiters: Vec<(
         std::sync::Arc<SharedBufferBacking>,
@@ -443,6 +445,7 @@ impl JsRuntime {
             symbols,
             microtasks: std::collections::VecDeque::new(),
             active_microtask_roots: Vec::new(),
+            unhandled_rejections: Vec::new(),
             console_lines: Vec::new(),
             active_frames: Vec::new(),
             module_cache: HashMap::new(),
@@ -456,12 +459,13 @@ impl JsRuntime {
             module_loader: None,
             module_bytes_loader: None,
             call_depth: 0,
-            max_call_depth: 256,
+            max_call_depth: 768,
             max_steps: None,
             step_count: 0,
             native_new_target: None,
             call_stack_callees: Vec::new(),
             template_cache: HashMap::new(),
+            utf16_cache: Vec::new(),
             host_root_tracers: Vec::new(),
             async_waiters: Vec::new(),
             can_block: true,
@@ -1882,6 +1886,8 @@ impl JsRuntime {
                             Ok(JsValue::Undefined)
                         }),
                     );
+                    self.add_gc_ref(on_ok, mod_p);
+                    self.add_gc_ref(on_err, mod_p);
                     self.promise_then(
                         inner_p,
                         Some(JsValue::Object(on_ok)),
@@ -1924,6 +1930,11 @@ impl JsRuntime {
                 Ok(JsValue::Undefined)
             }),
         );
+        self.add_gc_ref(on_ok, mod_p);
+        for &d_id in &dep_promises {
+            self.add_gc_ref(on_ok, d_id);
+        }
+        self.add_gc_ref(on_err, mod_p);
         self.promise_then(dp, Some(JsValue::Object(on_ok)), Some(JsValue::Object(on_err)));
     }
 
@@ -2007,6 +2018,8 @@ impl JsRuntime {
                         Ok(JsValue::Undefined)
                     }),
                 );
+                self.add_gc_ref(on_fin_ok, mod_p);
+                self.add_gc_ref(on_fin_err, mod_p);
                 self.promise_then(
                     mod_inner_p,
                     Some(JsValue::Object(on_fin_ok)),
@@ -2054,6 +2067,10 @@ impl JsRuntime {
                         Ok(JsValue::Undefined)
                     }),
                 );
+                self.add_gc_ref(on_ok, holder);
+                self.add_gc_ref(on_ok, mod_inner_p);
+                self.add_gc_ref(on_err, holder);
+                self.add_gc_ref(on_err, mod_inner_p);
                 self.promise_then(
                     awaited_p,
                     Some(JsValue::Object(on_ok)),
@@ -2252,6 +2269,16 @@ impl JsRuntime {
             .and_then(|b| b.downcast_mut::<T>())
     }
 
+    pub fn add_gc_ref(&mut self, owner: ObjectId, target: ObjectId) {
+        self.heap.get_obj_mut(owner).gc_refs.push(target);
+    }
+
+    pub fn add_gc_val_ref(&mut self, owner: ObjectId, val: &JsValue) {
+        if let JsValue::Object(oid) = val {
+            self.heap.get_obj_mut(owner).gc_refs.push(*oid);
+        }
+    }
+
     pub fn create_error_object(&mut self, kind: ErrorKind, message: &str) -> ObjectId {
         let proto = match kind {
             ErrorKind::Error | ErrorKind::InternalError => self.intrinsics.error_proto,
@@ -2322,13 +2349,29 @@ impl JsRuntime {
                 kind,
                 message,
                 object,
-                ..
+                stack,
             } => {
-                if let Some(oid) = object {
-                    JsValue::Object(oid)
+                let oid = if let Some(oid) = object {
+                    oid
                 } else {
-                    JsValue::Object(self.create_error_object(kind, &message))
+                    self.create_error_object(kind, &message)
+                };
+                if !stack.is_empty() {
+                    let trace = stack.join(" <- ");
+                    let full = if message.is_empty() {
+                        format!("{} | {}", kind.name(), trace)
+                    } else {
+                        format!("{}: {} | {}", kind.name(), message, trace)
+                    };
+                    if let ObjectKind::Error(ref mut ed) = self.heap.get_obj_mut(oid).kind {
+                        ed.stack = full.clone();
+                    }
+                    self.heap.get_obj_mut(oid).set_own_prop(
+                        PropertyKey::from("stack"),
+                        PropEntry::data(JsValue::String(full), true, false, true),
+                    );
                 }
+                JsValue::Object(oid)
             }
         }
     }
@@ -2461,6 +2504,62 @@ impl JsRuntime {
         self.microtasks.push_back(Microtask::Native(Box::new(f)));
     }
 
+    fn quick_str_sig(s: &str) -> u64 {
+        let b = s.as_bytes();
+        let len = b.len();
+        let mut h = (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if len >= 8 {
+            h ^= u64::from_le_bytes(b[0..8].try_into().unwrap());
+            h = h.rotate_left(17).wrapping_mul(0x517C_C1B7_2722_0A95);
+            h ^= u64::from_le_bytes(b[len - 8..len].try_into().unwrap());
+            h = h.rotate_left(13).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mid = len / 2;
+            h ^= u64::from_le_bytes(b[mid - 4..mid + 4].try_into().unwrap());
+        } else {
+            for &byte in b {
+                h = h.wrapping_mul(31).wrapping_add(byte as u64);
+            }
+        }
+        h
+    }
+
+    pub fn str_utf16_slice<'a>(&'a mut self, s: &str) -> &'a [u16] {
+        let sig = Self::quick_str_sig(s);
+        if let Some(pos) = self
+            .utf16_cache
+            .iter()
+            .position(|(h, cs, _)| *h == sig && cs.len() == s.len() && cs.as_str() == s)
+        {
+            return &self.utf16_cache[pos].2;
+        }
+        let units: Vec<u16> = s.encode_utf16().collect();
+        if self.utf16_cache.len() >= 4 {
+            self.utf16_cache.remove(0);
+        }
+        self.utf16_cache.push((sig, s.to_string(), units));
+        &self.utf16_cache.last().unwrap().2
+    }
+
+    pub fn str_utf16_len(&mut self, s: &str) -> usize {
+        if s.is_ascii() {
+            s.len()
+        } else if s.len() >= 64 {
+            self.str_utf16_slice(s).len()
+        } else {
+            s.encode_utf16().count()
+        }
+    }
+
+    pub fn str_utf16_unit(&mut self, s: &str, idx: usize) -> Option<u16> {
+        if s.is_ascii() {
+            s.as_bytes().get(idx).map(|&b| b as u16)
+        } else if s.len() >= 64 {
+            self.str_utf16_slice(s).get(idx).copied()
+        } else {
+            s.encode_utf16().nth(idx)
+        }
+    }
+
     pub fn drain_microtasks(&mut self) {
         let mut guard = 0usize;
         while let Some(task) = self.microtasks.pop_front() {
@@ -2468,6 +2567,7 @@ impl JsRuntime {
             if guard > 100_000 {
                 break;
             }
+            self.step_count = 0;
             match task {
                 Microtask::Callback { func, this, args } => {
                     let _ = self.call_function(func, this, &args);
@@ -2656,6 +2756,7 @@ impl JsRuntime {
         }
         root_objs.extend_from_slice(&self.current_module_exports);
         root_objs.extend_from_slice(&self.active_microtask_roots);
+        root_objs.extend_from_slice(&self.unhandled_rejections);
         for mt in &self.microtasks {
             match mt {
                 Microtask::Callback { func, this, args } => {
@@ -2800,7 +2901,16 @@ impl JsRuntime {
         self.heap.collect_garbage(&root_objs, &root_envs);
     }
 
+    pub fn set_html_dda(&mut self, oid: ObjectId, val: bool) {
+        self.heap.get_obj_mut(oid).is_html_dda = val;
+    }
+
     pub fn to_boolean(&self, val: &JsValue) -> bool {
+        if let JsValue::Object(oid) = val {
+            if self.heap.get_obj(*oid).is_html_dda {
+                return false;
+            }
+        }
         val.to_boolean()
     }
 
@@ -3122,10 +3232,20 @@ impl JsRuntime {
             }
             ObjectKind::StringObj(s) => {
                 if k == "length" {
-                    return Ok(Some(JsValue::Number(s.encode_utf16().count() as f64)));
+                    let len = if s.is_ascii() {
+                        s.len()
+                    } else {
+                        s.encode_utf16().count()
+                    };
+                    return Ok(Some(JsValue::Number(len as f64)));
                 }
                 if let Some(idx) = parse_array_index(k) {
-                    if let Some(u) = s.encode_utf16().nth(idx as usize) {
+                    let u = if s.is_ascii() {
+                        s.as_bytes().get(idx as usize).map(|&b| b as u16)
+                    } else {
+                        s.encode_utf16().nth(idx as usize)
+                    };
+                    if let Some(u) = u {
                         let ch = String::from_utf16_lossy(&[u]);
                         return Ok(Some(JsValue::String(ch)));
                     }
@@ -4858,6 +4978,12 @@ impl JsRuntime {
             | (JsValue::Null, JsValue::Null)
             | (JsValue::Undefined, JsValue::Null)
             | (JsValue::Null, JsValue::Undefined) => Ok(true),
+            (JsValue::Object(oid), JsValue::Undefined | JsValue::Null)
+            | (JsValue::Undefined | JsValue::Null, JsValue::Object(oid))
+                if self.heap.get_obj(*oid).is_html_dda =>
+            {
+                Ok(true)
+            }
             (JsValue::Number(_), JsValue::Number(_))
             | (JsValue::String(_), JsValue::String(_))
             | (JsValue::Boolean(_), JsValue::Boolean(_))
@@ -4994,8 +5120,10 @@ impl JsRuntime {
             JsValue::BigInt(_) => "bigint",
             JsValue::String(_) => "string",
             JsValue::Symbol(_) => "symbol",
-            JsValue::Object(_) => {
-                if self.is_callable(val) {
+            JsValue::Object(oid) => {
+                if self.heap.get_obj(*oid).is_html_dda {
+                    "undefined"
+                } else if self.is_callable(val) {
                     "function"
                 } else {
                     "object"
@@ -5411,6 +5539,9 @@ impl JsRuntime {
                 Ok(JsValue::Undefined)
             }),
         );
+        self.add_gc_ref(on_ok, out_p);
+        self.add_gc_ref(on_err, out_p);
+        self.add_gc_ref(on_err, sync_iter);
         self.promise_then(
             value_p,
             Some(JsValue::Object(on_ok)),
@@ -5524,6 +5655,9 @@ impl JsRuntime {
                 Ok(JsValue::Object(out_p))
             }),
         );
+        self.add_gc_ref(next_wrapper, sync_iter);
+        self.add_gc_ref(return_wrapper, sync_iter);
+        self.add_gc_ref(throw_wrapper, sync_iter);
         let _ = self.set_property(obj, "next", JsValue::Object(next_wrapper));
         let _ = self.set_property(obj, "return", JsValue::Object(return_wrapper));
         let _ = self.set_property(obj, "throw", JsValue::Object(throw_wrapper));
@@ -5638,6 +5772,45 @@ impl JsRuntime {
         Ok(out)
     }
 
+    pub fn create_array_buffer_from_bytes(&mut self, bytes: Vec<u8>) -> ObjectId {
+        self.heap.alloc_object(JsObject::new(
+            Some(self.intrinsics.array_buffer_proto),
+            ObjectKind::ArrayBuffer(ArrayBufferData {
+                bytes,
+                detached: false,
+            }),
+        ))
+    }
+
+    pub fn extract_buffer_bytes(&self, val: &JsValue) -> Option<Vec<u8>> {
+        let oid = val.as_object()?;
+        match &self.heap.get_obj(oid).kind {
+            ObjectKind::ArrayBuffer(ab) if !ab.detached => Some(ab.bytes.clone()),
+            ObjectKind::TypedArray(ta) => {
+                if let ObjectKind::ArrayBuffer(ab) = &self.heap.get_obj(ta.buffer).kind {
+                    if !ab.detached {
+                        let start = ta.byte_offset.min(ab.bytes.len());
+                        let blen = ta.length.saturating_mul(ta.kind.element_size());
+                        let end = (start + blen).min(ab.bytes.len());
+                        return Some(ab.bytes[start..end].to_vec());
+                    }
+                }
+                None
+            }
+            ObjectKind::DataView(dv) => {
+                if let ObjectKind::ArrayBuffer(ab) = &self.heap.get_obj(dv.buffer).kind {
+                    if !ab.detached {
+                        let start = dv.byte_offset.min(ab.bytes.len());
+                        let end = (start + dv.byte_length).min(ab.bytes.len());
+                        return Some(ab.bytes[start..end].to_vec());
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub fn create_promise(&mut self) -> ObjectId {
         self.heap.alloc_object(JsObject::new(
             Some(self.intrinsics.promise_proto),
@@ -5697,6 +5870,8 @@ impl JsRuntime {
                             Ok(JsValue::Undefined)
                         }),
                     );
+                    self.add_gc_ref(res_cb, pid);
+                    self.add_gc_ref(rej_cb, pid);
                     self.microtasks.push_back(Microtask::PromiseThenable {
                         then_fn,
                         thenable: thenable_id,
@@ -5737,6 +5912,15 @@ impl JsRuntime {
             }
             _ => return,
         };
+        if reactions.is_empty() {
+            let handled = matches!(
+                self.heap.get_obj(promise_id).kind,
+                ObjectKind::Promise(ref p) if p.handled
+            );
+            if !handled && self.unhandled_rejections.len() < 32 {
+                self.unhandled_rejections.push(promise_id);
+            }
+        }
         for r in reactions {
             self.schedule_promise_reaction(r, false, reason.clone());
         }

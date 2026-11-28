@@ -1022,6 +1022,10 @@ impl JsRuntime {
                         Ok(JsValue::Undefined)
                     }),
                 );
+                self.add_gc_ref(on_ok, holder);
+                self.add_gc_ref(on_ok, promise);
+                self.add_gc_ref(on_err, holder);
+                self.add_gc_ref(on_err, promise);
                 self.promise_then(awaited_p, Some(JsValue::Object(on_ok)), Some(JsValue::Object(on_err)));
             }
             Ok(_) => {
@@ -1147,6 +1151,8 @@ impl JsRuntime {
                         Ok(JsValue::Undefined)
                     }),
                 );
+                self.add_gc_ref(on_ok, gen_id);
+                self.add_gc_ref(on_err, gen_id);
                 self.promise_then(
                     p,
                     Some(JsValue::Object(on_ok)),
@@ -1277,6 +1283,8 @@ impl JsRuntime {
                                 Ok(JsValue::Undefined)
                             }),
                         );
+                        self.add_gc_ref(on_ok, gen_id);
+                        self.add_gc_ref(on_err, gen_id);
                         self.promise_then(
                             p,
                             Some(JsValue::Object(on_ok)),
@@ -1421,6 +1429,8 @@ impl JsRuntime {
                                 Ok(JsValue::Undefined)
                             }),
                         );
+                        self.add_gc_ref(on_ok, gen_id);
+                        self.add_gc_ref(on_err, gen_id);
                         self.promise_then(
                             p,
                             Some(JsValue::Object(on_ok)),
@@ -1514,6 +1524,8 @@ impl JsRuntime {
                                 Ok(JsValue::Undefined)
                             }),
                         );
+                        self.add_gc_ref(on_ok, gen_id);
+                        self.add_gc_ref(on_err, gen_id);
                         self.promise_then(
                             p,
                             Some(JsValue::Object(on_ok)),
@@ -2486,10 +2498,12 @@ impl JsRuntime {
             if let Some(limit) = self.max_steps {
                 self.step_count += 1;
                 if self.step_count > limit {
-                    return Err(JsError::internal("Execution step limit exceeded"));
+                    self.unwind_throw(frame, JsError::internal("Execution step limit exceeded"))?;
                 }
             }
-            if self.call_depth == 0 && self.heap.alloc_since_gc() > 32_768 {
+            if self.call_depth == 0
+                && self.heap.alloc_since_gc() > self.heap.live_object_count().max(65_536)
+            {
                 self.collect_garbage_with_frame(frame);
             }
             if frame.ip >= frame.chunk.ops.len() {
@@ -2510,7 +2524,17 @@ impl JsRuntime {
     }
 
     pub fn unwind_throw(&mut self, frame: &mut CallFrame, err: JsError) -> Result<(), JsError> {
-        while let Some(handler) = frame.handlers.last_mut() {
+        let is_step_abort = matches!(
+            err,
+            JsError::Native {
+                kind: ErrorKind::InternalError,
+                ..
+            }
+        );
+        while !is_step_abort {
+            let Some(handler) = frame.handlers.last_mut() else {
+                break;
+            };
             if !handler.in_catch && !handler.in_finally {
                 if let Some(catch_ip) = handler.catch_ip {
                     handler.in_catch = true;
@@ -2541,6 +2565,38 @@ impl JsRuntime {
                 }
             }
             frame.handlers.pop();
+        }
+        let mut err = err;
+        if let JsError::Native { ref mut stack, .. } = err {
+            if stack.len() < 8 {
+                let end = frame.ip.min(frame.chunk.ops.len());
+                let start = end.saturating_sub(6);
+                let mut ops_desc = Vec::new();
+                for op in &frame.chunk.ops[start..end] {
+                    match op {
+                        Op::GetVar(i) | Op::GetVarWithThis(i) => {
+                            ops_desc.push(format!("var({})", get_const_str(&frame.chunk, *i)));
+                        }
+                        Op::GetProp(i) => {
+                            ops_desc.push(format!(".{}", get_const_str(&frame.chunk, *i)));
+                        }
+                        Op::SetProp(i) => {
+                            ops_desc.push(format!(".{}=", get_const_str(&frame.chunk, *i)));
+                        }
+                        Op::PushConst(i) => {
+                            if let Some(ConstValue::String(s)) = frame.chunk.consts.get(*i as usize) {
+                                let short: String = s.chars().take(24).collect();
+                                ops_desc.push(format!("\"{}\"", short));
+                            }
+                        }
+                        Op::Call(n) => ops_desc.push(format!("call({})", n)),
+                        Op::CallMethod(n) => ops_desc.push(format!("mcall({})", n)),
+                        Op::New(n) => ops_desc.push(format!("new({})", n)),
+                        _ => {}
+                    }
+                }
+                stack.push(format!("ip={}[{}]", end, ops_desc.join(" ")));
+            }
         }
         Err(err)
     }
@@ -3480,13 +3536,13 @@ impl JsRuntime {
             Op::Jump(target) => frame.ip = target as usize,
             Op::JumpIfFalse(target) => {
                 let v = frame.stack.pop().unwrap();
-                if !v.to_boolean() {
+                if !self.to_boolean(&v) {
                     frame.ip = target as usize;
                 }
             }
             Op::JumpIfTrue(target) => {
                 let v = frame.stack.pop().unwrap();
-                if v.to_boolean() {
+                if self.to_boolean(&v) {
                     frame.ip = target as usize;
                 }
             }
@@ -5076,10 +5132,10 @@ impl JsRuntime {
             JsValue::String(s) => {
                 if let PropertyKey::String(ref k) = key {
                     if k == "length" {
-                        return Ok(JsValue::Number(s.encode_utf16().count() as f64));
+                        return Ok(JsValue::Number(self.str_utf16_len(s) as f64));
                     }
                     if let Some(idx) = parse_array_index(k) {
-                        if let Some(u) = s.encode_utf16().nth(idx as usize) {
+                        if let Some(u) = self.str_utf16_unit(s, idx as usize) {
                             return Ok(JsValue::String(String::from_utf16_lossy(&[u])));
                         }
                         return Ok(JsValue::Undefined);
@@ -5553,7 +5609,7 @@ impl JsRuntime {
                 JsValue::Number(n) => Ok(JsValue::Number(-n)),
                 _ => unreachable!(),
             },
-            UnaryOp::Not => Ok(JsValue::Boolean(!val.to_boolean())),
+            UnaryOp::Not => Ok(JsValue::Boolean(!self.to_boolean(&val))),
             UnaryOp::BitNot => match self.to_numeric(&val)? {
                 JsValue::BigInt(n) => Ok(JsValue::BigInt(n.bitnot())),
                 JsValue::Number(n) => Ok(JsValue::Number((!to_int32(n)) as f64)),
